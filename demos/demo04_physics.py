@@ -36,7 +36,11 @@ DROP_HEIGHT = 0.02     # m above current position
 def load_parts(glb_path: str, mesh_dir: str):
     """Apply world transforms, convert to metres, export OBJs.
 
-    Returns [(name, mesh_m, mass_kg, com_world_mm, quat_world)].
+    Returns [(name, mesh_m, mass_kg, com_world_mm)].
+    Mass: visual meshes from sand3d/Blender are often non-watertight
+    (open bases, booleaned seams), so |volume| can be ~0. Fallback chain:
+    watertight volume -> convex hull volume -> bounding-box volume.
+    This is standard practice for collision proxies anyway.
     """
     import trimesh
     os.makedirs(mesh_dir, exist_ok=True)
@@ -51,11 +55,27 @@ def load_parts(glb_path: str, mesh_dir: str):
             continue
         tm.apply_transform(transform)               # world placement!
         com_mm = np.asarray(tm.centroid, dtype=float)   # mm, world
+
+        vol_mm3 = abs(float(tm.volume))
+        if tm.is_watertight and vol_mm3 > 1.0:
+            vol_used, vol_src = vol_mm3, "watertight"
+        else:
+            hull_vol = abs(float(tm.convex_hull.volume))
+            if hull_vol > 1.0:
+                vol_used, vol_src = hull_vol, "convex_hull"
+            else:
+                ext = tm.extents
+                vol_used = float(np.prod(ext))
+                vol_src = "bbox"
+        mass = vol_used * (SCALE ** 3) * DENSITY    # mm^3 -> m^3 -> kg
+
         tm.apply_scale(SCALE)                       # -> metres
-        mass = abs(float(tm.volume)) * DENSITY
         tm.export(os.path.join(mesh_dir, f"part_{i}.obj"))
         parts.append((geom_name, tm, mass, com_mm))
+        print(f"    part '{geom_name}': volume source={vol_src} "
+              f"({vol_used:.0f} mm^3) -> mass {mass:.2f} kg")
     return parts
+
 
 
 def build_mjcf(parts) -> str:
@@ -65,10 +85,19 @@ def build_mjcf(parts) -> str:
     for j, (name, tm, mass, com_mm) in enumerate(parts):
         x0, y0, z0 = com_mm * SCALE
         z0 += DROP_HEIGHT
+        # explicit diag inertia from the hull: non-watertight meshes make
+        # MuJoCo's mesh-inertia computation unreliable; hull inertia is
+        # always well-defined. This matches the mass fallback chain anyway.
+        inertia = tm.convex_hull.moment_inertia
+        inertia = np.asarray(inertia, dtype=float) * (SCALE ** 5)  # mm^5 -> m^5
+        ixx, iyy, izz = (max(float(v) * DENSITY, 1e-6) for v in
+                         (inertia[0], inertia[4], inertia[8]))
         bodies.append(f"""
     <body name="part_{j}" pos="{x0:.5f} {y0:.5f} {z0:.5f}">
       <freejoint/>
-      <geom name="g_{j}" type="mesh" mesh="mesh_{j}" mass="{mass:.4f}"
+      <inertial pos="0 0 0" mass="{mass:.4f}"
+                diaginertia="{ixx:.6f} {iyy:.6f} {izz:.6f}"/>
+      <geom name="g_{j}" type="mesh" mesh="mesh_{j}"
             friction="0.8 0.005 0.0001" solref="0.01 1"/>
     </body>""")
     assets = "".join(f'<mesh name="mesh_{j}" file="part_{j}.obj"/>'
