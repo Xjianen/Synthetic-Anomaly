@@ -46,11 +46,28 @@ def _rec(part, category, operator, severity, intent, args, sid, extent="whole_pa
     )
 
 
+def _fresh_scene():
+    """Clear the bpy scene so every variant starts with clean part names.
+
+    Without this, rebuilding the chair three times in one process makes
+    Blender rename duplicates (seat.001, seat.002 ...) -- which would
+    poison the part_name = label anchor mapping.
+    """
+    try:
+        import bpy
+        for ob in list(bpy.data.objects):
+            if ob.users_scene:
+                bpy.data.objects.remove(ob, do_unlink=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"    (scene clear skipped: {e})")
+
+
 def main():
     out_root = "output/demo03"
     os.makedirs(out_root, exist_ok=True)
 
     print("[variant A] remove: right_front_leg (severity 0.7)")
+    _fresh_scene()
     obj_a = chair(without={"right_front_leg"})
     rec_a = _rec("right_front_leg", "structural.remove", "remove", 0.7,
                  "settle", {"route": "parameterized_rebuild"}, "demo03_A")
@@ -58,6 +75,7 @@ def main():
           "leg removed; chair should lose support and tip/settle in MuJoCo")
 
     print("[variant B] misalign: back_panel offset (0,0,60)mm (severity 0.4)")
+    _fresh_scene()
     obj_b = chair(shifts={"back_panel": (0, 0, 60)})
     rec_b = _rec("back_panel", "structural.misalign", "misalign", 0.4,
                  "preserve", {"offset_mm": [0, 0, 60]}, "demo03_B")
@@ -65,6 +83,7 @@ def main():
           "back panel shifted; anomaly is the displacement itself (preserve)")
 
     print("[variant C] remove both back legs (severity 0.9, combined)")
+    _fresh_scene()
     obj_c = chair(without={"left_back_leg", "right_back_leg"})
     rec_c1 = _rec("left_back_leg", "combined.multi", "remove", 0.9,
                   "settle", {"route": "parameterized_rebuild"}, "demo03_C",

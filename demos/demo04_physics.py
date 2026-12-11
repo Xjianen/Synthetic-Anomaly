@@ -36,14 +36,21 @@ MESH_DIR = "output/demo04/meshes"
 
 
 def load_parts(glb_path: str):
-    """World-placed meshes (ALREADY in metres), centred OBJs, hull masses.
+    """World-placed meshes (metres), Y-up -> Z-up corrected, hull masses.
 
-    Returns (parts, com, union_ext) where parts is a list of dicts with
-    name / centroid(m, world) / mass / volume source / mesh file.
+    glTF is Y-up; trimesh loads it as-is, so the chair arrives LYING DOWN
+    (its up axis on world +Y). Rotate +90 deg about X (Y->Z) so gravity
+    acts along the chair's own up axis. Symptom before the fix: every
+    variant 'tipped' at ~176 deg, including the intact one.
+
+    Returns (parts, com, union_ext); parts: name/centroid/mass/vol/src/
+    mesh/bmin/bmax.
     """
     import trimesh
     os.makedirs(MESH_DIR, exist_ok=True)
     scene = trimesh.load(glb_path, force="scene")
+    y_up_to_z_up = trimesh.transformations.rotation_matrix(
+        np.pi / 2.0, [1.0, 0.0, 0.0])          # Y -> Z, Z -> -Y
 
     parts = []
     for i, node in enumerate(scene.graph.nodes_geometry):
@@ -54,6 +61,7 @@ def load_parts(glb_path: str):
         if tm is None or len(tm.faces) == 0:
             continue
         tm.apply_transform(transform)                # world placement
+        tm.apply_transform(y_up_to_z_up)             # stand the object up
         centroid = np.asarray(tm.centroid, dtype=float).copy()
         b = tm.bounds.copy()                         # world bounds, metres
 
