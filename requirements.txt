@@ -1,0 +1,5 @@
+sand3d          # pulls bpy (Blender kernel) with it
+mujoco
+trimesh
+numpy
+huggingface_hub
