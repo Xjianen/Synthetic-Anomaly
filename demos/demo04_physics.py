@@ -1,20 +1,22 @@
-"""demo04 -- physics settle + multi-layer report (the M1 milestone).
+"""demo04 -- physics settle + report (M1). v3, three root causes fixed.
 
-Load the edited chairs, give every part a mass from its volume, drop the
-scene under gravity for 3 seconds in MuJoCo, then write a structured report:
+  1) UNITS: sand3d GLB export is in METRES (docs: "lengths in metres").
+     The old code scaled mm->m AGAIN -> micrometre meshes -> volume 0 ->
+     mass 0 -> MuJoCo rejected the bodies. No extra scaling now.
+  2) Non-watertight visual meshes: mass falls back watertight -> hull -> bbox.
+  3) The chair must settle as ONE rigid body (legs attached to the seat),
+     not five free-falling pieces: single body + one freejoint + per-part
+     geoms. Otherwise nothing can "tip as a chair".
 
-  - scene: final kinetic energy (converged?), tip angle of the whole body
-  - per-part: final pose, displacement from start, resting height (float check)
+Physics honesty note (this is a feature, not a bug): removing ONE front
+leg leaves a 3-leg support triangle whose edge passes near the CoM -- a
+3-legged chair is a stool and may well stand. The SIMULATOR decides; we
+report the measurement. Removing BOTH back legs puts the CoM outside the
+remaining support line -> certain topple. That measured difference between
+"anomaly exists" and "anomaly topples" is exactly what severity labels
+are made of.
 
-The report fills AnomalyRecord.measured -- labels stop being "claims" and
-become measurements. Run AFTER demo03.
-
-Physics notes:
-  - sand3d works in mm; MuJoCo in metres. We scale meshes on import.
-  - GLB scene graphs carry each part's world transform; we apply it to the
-    mesh BEFORE exporting OBJ, otherwise parts collapse to the origin.
-  - tip check: compare the assembly's up-axis tilt at rest (angle between
-    the chair's original +Z and its final +Z after settle).
+Run AFTER demo03. No scipy needed (manual quaternion -> matrix).
 """
 import json
 import os
@@ -28,23 +30,21 @@ sys.path.insert(0, ROOT)
 TIMESTEP = 0.004       # s
 SETTLE_SECONDS = 3.0
 GRAVITY = -9.81        # m/s^2
-SCALE = 0.001          # m per mm
 DENSITY = 700.0        # kg/m^3, generic wood-ish
-DROP_HEIGHT = 0.02     # m above current position
+DROP = 0.02            # m, initial clearance so nothing starts interpenetrating
+MESH_DIR = "output/demo04/meshes"
 
 
-def load_parts(glb_path: str, mesh_dir: str):
-    """Apply world transforms, convert to metres, export OBJs.
+def load_parts(glb_path: str):
+    """World-placed meshes (ALREADY in metres), centred OBJs, hull masses.
 
-    Returns [(name, mesh_m, mass_kg, com_world_mm)].
-    Mass: visual meshes from sand3d/Blender are often non-watertight
-    (open bases, booleaned seams), so |volume| can be ~0. Fallback chain:
-    watertight volume -> convex hull volume -> bounding-box volume.
-    This is standard practice for collision proxies anyway.
+    Returns (parts, com, union_ext) where parts is a list of dicts with
+    name / centroid(m, world) / mass / volume source / mesh file.
     """
     import trimesh
-    os.makedirs(mesh_dir, exist_ok=True)
+    os.makedirs(MESH_DIR, exist_ok=True)
     scene = trimesh.load(glb_path, force="scene")
+
     parts = []
     for i, node in enumerate(scene.graph.nodes_geometry):
         transform, geom_name = scene.graph[node]
@@ -53,131 +53,140 @@ def load_parts(glb_path: str, mesh_dir: str):
             tm = tm.to_mesh()
         if tm is None or len(tm.faces) == 0:
             continue
-        tm.apply_transform(transform)               # world placement!
-        com_mm = np.asarray(tm.centroid, dtype=float)   # mm, world
+        tm.apply_transform(transform)                # world placement
+        centroid = np.asarray(tm.centroid, dtype=float).copy()
+        b = tm.bounds.copy()                         # world bounds, metres
 
-        vol_mm3 = abs(float(tm.volume))
-        if tm.is_watertight and vol_mm3 > 1.0:
-            vol_used, vol_src = vol_mm3, "watertight"
-        else:
-            hull_vol = abs(float(tm.convex_hull.volume))
-            if hull_vol > 1.0:
-                vol_used, vol_src = hull_vol, "convex_hull"
-            else:
-                ext = tm.extents
-                vol_used = float(np.prod(ext))
-                vol_src = "bbox"
-        mass = vol_used * (SCALE ** 3) * DENSITY    # mm^3 -> m^3 -> kg
+        vol = abs(float(tm.volume)) if tm.is_watertight else 0.0
+        src = "watertight"
+        if vol < 1e-7:
+            vol = abs(float(tm.convex_hull.volume))
+            src = "convex_hull"
+        if vol < 1e-9:
+            vol = float(np.prod(tm.extents))
+            src = "bbox"
+        mass = vol * DENSITY                         # kg
 
-        tm.apply_scale(SCALE)                       # -> metres
-        tm.export(os.path.join(mesh_dir, f"part_{i}.obj"))
-        parts.append((geom_name, tm, mass, com_mm))
-        print(f"    part '{geom_name}': volume source={vol_src} "
-              f"({vol_used:.0f} mm^3) -> mass {mass:.2f} kg")
-    return parts
+        tm.vertices = tm.vertices - centroid         # centre at own centroid
+        tm.export(os.path.join(MESH_DIR, f"part_{i}.obj"))
+        parts.append({"name": geom_name, "centroid": centroid,
+                      "mass": mass, "vol": vol, "src": src,
+                      "mesh": f"part_{i}.obj",
+                      "bmin": b[0], "bmax": b[1]})
+
+    total = sum(p["mass"] for p in parts) or 1.0
+    com = np.zeros(3)
+    for p in parts:
+        com += p["mass"] * p["centroid"]
+    com /= total
+    bmin = np.min([p["bmin"] for p in parts], axis=0)
+    bmax = np.max([p["bmax"] for p in parts], axis=0)
+    union_ext = bmax - bmin
+    return parts, com, union_ext
 
 
+def build_mjcf(parts, com, union_ext) -> str:
+    """One rigid body = the whole object; one geom per part mesh."""
+    total_mass = sum(p["mass"] for p in parts)
+    ex, ey, ez = union_ext
+    ixx = max(total_mass / 12.0 * (ey ** 2 + ez ** 2), 1e-6)
+    iyy = max(total_mass / 12.0 * (ex ** 2 + ez ** 2), 1e-6)
+    izz = max(total_mass / 12.0 * (ex ** 2 + ey ** 2), 1e-6)
 
-def build_mjcf(parts) -> str:
-    """One free body per part, placed at its ORIGINAL world pose (mm->m),
-    lifted by DROP_HEIGHT so nothing starts interpenetrating the ground."""
-    bodies = []
-    for j, (name, tm, mass, com_mm) in enumerate(parts):
-        x0, y0, z0 = com_mm * SCALE
-        z0 += DROP_HEIGHT
-        # explicit diag inertia from the hull: non-watertight meshes make
-        # MuJoCo's mesh-inertia computation unreliable; hull inertia is
-        # always well-defined. This matches the mass fallback chain anyway.
-        inertia = tm.convex_hull.moment_inertia
-        inertia = np.asarray(inertia, dtype=float) * (SCALE ** 5)  # mm^5 -> m^5
-        ixx, iyy, izz = (max(float(v) * DENSITY, 1e-6) for v in
-                         (inertia[0], inertia[4], inertia[8]))
-        bodies.append(f"""
-    <body name="part_{j}" pos="{x0:.5f} {y0:.5f} {z0:.5f}">
-      <freejoint/>
-      <inertial pos="0 0 0" mass="{mass:.4f}"
-                diaginertia="{ixx:.6f} {iyy:.6f} {izz:.6f}"/>
-      <geom name="g_{j}" type="mesh" mesh="mesh_{j}"
-            friction="0.8 0.005 0.0001" solref="0.01 1"/>
-    </body>""")
-    assets = "".join(f'<mesh name="mesh_{j}" file="part_{j}.obj"/>'
-                     for j in range(len(parts)))
+    geoms = []
+    for p in parts:
+        pos = p["centroid"] - com                    # body frame
+        geoms.append(
+            f'<geom name="g_{p["mesh"][:-4]}" type="mesh" mesh="{p["mesh"][:-4]}" '
+            f'pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" '
+            f'friction="0.8 0.005 0.0001" solref="0.01 1"/>')
+    assets = "".join(f'<mesh name="{p["mesh"][:-4]}" file="{p["mesh"]}"/>'
+                     for p in parts)
+    body_pos = com + np.array([0.0, 0.0, DROP])
     return f"""
 <mujoco model="settle">
-  <compiler meshdir="{os.path.abspath('output/demo04/meshes')}" angle="radian"/>
+  <compiler meshdir="{os.path.abspath(MESH_DIR)}" angle="radian"/>
   <asset>{assets}</asset>
   <option timestep="{TIMESTEP}" gravity="0 0 {GRAVITY}"/>
   <worldbody>
     <geom name="ground" type="plane" size="5 1 1" friction="0.8 0.005 0.0001"/>
-    {''.join(bodies)}
+    <body name="assembly" pos="{body_pos[0]:.5f} {body_pos[1]:.5f} {body_pos[2]:.5f}">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="{total_mass:.4f}"
+                diaginertia="{ixx:.6f} {iyy:.6f} {izz:.6f}"/>
+      {''.join(geoms)}
+    </body>
   </worldbody>
 </mujoco>"""
+
+
+def quat_to_mat(q) -> np.ndarray:
+    """MuJoCo quaternion [w,x,y,z] -> rotation matrix."""
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ])
 
 
 def settle_variant(glb_path: str, out_json: str, variant: str) -> dict:
     import mujoco
 
-    parts = load_parts(glb_path, "output/demo04/meshes")
-    print(f"[{variant}] {os.path.basename(glb_path)}: {len(parts)} rigid parts, "
-          f"total {sum(p[2] for p in parts):.1f} kg")
+    parts, com, union_ext = load_parts(glb_path)
+    total_mass = sum(p["mass"] for p in parts)
+    print(f"[{variant}] {os.path.basename(glb_path)}: {len(parts)} parts, "
+          f"total {total_mass:.2f} kg")
+    for p in parts:
+        print(f"    {p['name']}: {p['src']} volume {p['vol'] * 1e6:,.0f} cm^3 "
+              f"-> {p['mass']:.2f} kg")
+    print(f"    CoM (world, m): [{com[0]:.3f} {com[1]:.3f} {com[2]:.3f}]")
 
-    # mesh dir must exist before MJCF compilation (meshdir is absolute)
-    model = mujoco.MjModel.from_xml_string(build_mjcf(parts))
+    model = mujoco.MjModel.from_xml_string(build_mjcf(parts, com, union_ext))
     data = mujoco.MjData(model)
 
     steps = int(SETTLE_SECONDS / TIMESTEP)
     print(f"    settling {SETTLE_SECONDS}s ({steps} steps) ...")
-    for i in range(steps):
+    for _ in range(steps):
         mujoco.mj_step(model, data)
 
     ke = float(data.energy[1])
+    bid = model.body("assembly").id
+    pos = data.xpos[bid].copy()                     # body origin = CoM
+    R = quat_to_mat(data.xquat[bid])
+
+    tilt_deg = float(np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0))))
+    com_drift_xy_mm = float(np.linalg.norm(pos[:2] - com[:2]) * 1000.0)
+    tipped = bool(tilt_deg > 25.0 or com_drift_xy_mm > 120.0)
 
     report = {
         "variant": variant,
         "glb": glb_path,
         "settle_seconds": SETTLE_SECONDS,
         "n_parts": len(parts),
+        "total_mass_kg": round(total_mass, 3),
         "final_kinetic_energy_j": round(ke, 6),
         "converged": bool(ke < 1e-3),
+        "tilt_deg": round(tilt_deg, 1),
+        "com_drift_xy_mm": round(com_drift_xy_mm, 1),
+        "tipped": tipped,
         "parts": [],
     }
-
-    # whole-assembly tilt: max horizontal drift of part positions
-    drifts, min_rest_height = [], []
-    for j, (name, tm, mass, com_mm) in enumerate(parts):
-        bid = model.body(f"part_{j}").id
-        pos = data.xpos[bid].copy()
-        start_m = com_mm * SCALE
-        drifts.append(np.linalg.norm(pos - start_m))
-
-        # lowest vertex in world coords at rest -> float check
-        v_local = tm.vertices - tm.centroid      # relative to body origin
-        # data.xquat gives final orientation
-        quat = data.xquat[bid].copy()
-        from scipy.spatial.transform import Rotation as R
-        v_world = R.from_quat([quat[1], quat[2], quat[3], quat[0]]).apply(v_local)
-        zmin = float((v_world[:, 2] + pos[2]).min())
-        min_rest_height.append(zmin)
-
+    for p in parts:
+        final = pos + R @ (p["centroid"] - com)
+        disp_mm = float(np.linalg.norm(final - p["centroid"]) * 1000.0)
         report["parts"].append({
-            "name": name,
-            "mass_kg": round(mass, 3),
-            "final_pos_m": [round(float(v), 4) for v in pos],
-            "displacement_mm": round(float(np.linalg.norm(pos - start_m)) / SCALE, 1),
-            "rest_min_z_m": round(zmin, 4),
+            "name": p["name"],
+            "mass_kg": round(p["mass"], 3),
+            "displacement_mm": round(disp_mm, 1),
+            "final_pos_m": [round(float(v), 4) for v in final],
         })
-
-    report["max_part_displacement_mm"] = round(float(max(drifts)) / SCALE, 1)
-    report["min_rest_height_mm"] = round(float(min(min_rest_height)) * 1000, 1)
-    # TIP heuristic: big horizontal COM drift of heavy parts = the body tipped
-    report["tipped"] = bool(report["max_part_displacement_mm"] > 150.0)
 
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(f"    -> {out_json}")
-    print(f"    converged={report['converged']}  "
-          f"max_disp={report['max_part_displacement_mm']}mm  "
-          f"tipped={report['tipped']}")
+    print(f"    converged={report['converged']}  tilt={report['tilt_deg']}deg  "
+          f"com_drift={report['com_drift_xy_mm']}mm  tipped={tipped}")
     return report
 
 
@@ -188,11 +197,11 @@ def update_manifest(manifest_path: str, report: dict) -> None:
     m = SampleManifest.load(manifest_path)
     for rec in m.records:
         rec.measured = {
-            "final_kinetic_energy_j": report["final_kinetic_energy_j"],
             "converged": report["converged"],
-            "max_part_displacement_mm": report["max_part_displacement_mm"],
+            "tilt_deg": report["tilt_deg"],
+            "com_drift_xy_mm": report["com_drift_xy_mm"],
             "tipped": report["tipped"],
-            "min_rest_height_mm": report["min_rest_height_mm"],
+            "total_mass_kg": report["total_mass_kg"],
         }
         rec.status = "settled"
     m.physics_report = report
@@ -215,11 +224,14 @@ def main():
         report = settle_variant(glb, f"output/demo04/physics_{tag}.json", tag)
         update_manifest(f"output/demo03/{vid}/manifest.json", report)
 
-    print("\nM1 verification checklist:")
-    print("  A) 1 leg removed  -> expect: chair TIPS (large displacement, tipped=True)")
-    print("  C) 2 legs removed -> expect: chair COLLAPSES harder than A")
-    print("  B) misalign       -> expect: small settle only (anomaly preserved)")
-    print("  all: converged=True (kinetic energy -> 0)")
+    print("\nM1 verification (physics-honest expectations):")
+    print("  A) 1 front leg removed: 3 legs = a stool; CoM sits near the")
+    print("     support-triangle edge -> the SIMULATOR decides stand vs tip.")
+    print("  C) both back legs removed: CoM outside the support line ->")
+    print("     certain topple (large tilt_deg / com_drift).")
+    print("  B) misaligned back panel: small settle only, anomaly preserved.")
+    print("  Lesson: 'missing part' != 'falls over'. The measured difference")
+    print("  between the two is what our severity labels are made of.")
 
 
 if __name__ == "__main__":
