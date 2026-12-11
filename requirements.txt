@@ -2,4 +2,5 @@ sand3d          # pulls bpy (Blender kernel) with it
 mujoco
 trimesh
 numpy
+scipy
 huggingface_hub

@@ -1,11 +1,21 @@
 """demo02 -- build a normal chair sample with sand3d, part by part.
 
 This is the "normal sample" our pipeline mutates. Every part is a NAMED
-function -- those names become part-level anomaly labels later.
+part -- those names become part-level anomaly labels later.
 
-Run AFTER demo01 passes:
     python demos/demo02_chair.py
 Outputs -> output/demo02/chair_normal.glb / .urdf / .usda
+
+sand3d 1.7 facts used here (checked against docs/api.md):
+  box(name, w, d, h)          -- solid on Z=0, centred in X/Y (no 't' kwarg!)
+  cylinder(name, d, h)        -- along Z, from Z=0
+  at(ob, x=,y=,z=,rx=...)     -- SET values in the placement frame
+  transform(ob, x=,y=,z=...)  -- MOVE by deltas, "as a parent would"
+  always use what at/transform RETURN; the input object is consumed
+
+Editing philosophy (the pipeline's core idea): a part-level edit is a
+PARAMETER of the program. chair(without={"right_front_leg"}) IS the
+"leg removed" anomaly -- no bpy scene surgery, fully deterministic.
 """
 import os
 import sys
@@ -14,45 +24,64 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import sand3d as s3d
 
-MM = 1.0  # sand3d works in millimetres by default
+# ---- all dimensions in millimetres ----
+W, D = 400, 380          # seat width / depth
+SEAT_T = 30              # seat thickness
+LEG_D, LEG_H = 40, 430   # leg diameter / height
+BACK_H, BACK_T = 450, 30  # backrest height / thickness
+RAKE = 8                 # backrest backward tilt, degrees
+
+LEG_NAMES = ("left_front_leg", "right_front_leg",
+             "left_back_leg", "right_back_leg")
 
 
-# ---------------- part functions: one function = one named part ----------------
+# ------------- part functions: one function = one named part -------------
 
-def seat(w=400, d=380, t=30):
-    return s3d.box("seat", w=w, d=d, h=t)
-
-
-def backrest(w=400, h=450, t=30, rake=8):
-    """Backrest with a slight backward rake angle."""
-    panel = s3d.box("back_panel", w=w, h=h, t=t)
-    return s3d.at(panel, z=seat_t() / 2 + h / 2, rx=-rake)
+def seat():
+    return s3d.box("seat", w=W, d=D, h=SEAT_T)
 
 
-def seat_t():
-    return 30
+def leg(name):
+    return s3d.cylinder(name, d=LEG_D, h=LEG_H)
 
 
-def leg(d=40, h=430, name="leg"):
-    return s3d.cylinder(name, d=d, h=h)
+def backrest():
+    panel = s3d.box("back_panel", w=W, h=BACK_H, d=BACK_T)
+    return s3d.at(panel, z=SEAT_T / 2 + BACK_H / 2, rx=-RAKE)
 
 
-def chair(w=400, d=380, leg_d=40, leg_h=430, back_h=450):
-    # seat centre is our assembly origin; legs attach at the four corners
-    half_w, half_d = w / 2 - leg_d, d / 2 - leg_d
+def chair(without=frozenset(), shifts=None):
+    """Assemble the chair; edits are parameters, not scene surgery.
+
+    without : set of part names to OMIT (structural.remove anomaly)
+    shifts  : {part_name: (dx, dy, dz)} rigid offsets in mm
+              (structural.misalign anomaly)
+    """
+    shifts = shifts or {}
+    half_w, half_d = W / 2 - LEG_D, D / 2 - LEG_D
+
     legs = [
-        s3d.at(leg(d=leg_d, h=leg_h, name=f"{nm}_leg"),
-               x=sx * half_w, y=sy * half_d, z=-leg_h / 2)
-        for nm, sx, sy in (("left_front", 1, 1), ("right_front", -1, 1),
-                           ("left_back", 1, -1), ("right_back", -1, -1))
+        s3d.at(leg(name), x=sx * half_w, y=sy * half_d, z=-LEG_H / 2)
+        for name, sx, sy in zip(LEG_NAMES, (1, -1, 1, -1), (1, 1, -1, -1))
+        if name not in without
     ]
-    back = s3d.at(backrest(w=w, h=back_h), y=-d / 2 + 15)
-    return s3d.assembly(
-        "chair",
-        s3d.at(seat(w=w, d=d), z=0),
-        *legs,
-        back,
-    )
+    for name, (dx, dy, dz) in shifts.items():
+        if name in LEG_NAMES:
+            legs = [s3d.transform(l, x=dx, y=dy, z=dz)
+                    if l.name == name else l for l in legs]
+
+    back = None
+    if "back_panel" not in without:
+        back = s3d.at(backrest(), y=-D / 2 + BACK_T, z=SEAT_T + BACK_H / 2)
+        if "back_panel" in shifts:
+            dx, dy, dz = shifts["back_panel"]
+            back = s3d.transform(back, x=dx, y=dy, z=dz)
+
+    children = [seat()] if "seat" not in without else []
+    children += legs
+    if back is not None:
+        children.append(back)
+    return s3d.assembly("chair", *children)
 
 
 def main():
@@ -62,8 +91,7 @@ def main():
     s3d.export(obj, "output/demo02/chair_normal.urdf")
     s3d.export(obj, "output/demo02/chair_normal.usda")
     print("PARTS in this sample (label vocabulary):")
-    print("  seat, back_panel, left_front_leg, right_front_leg,")
-    print("  left_back_leg, right_back_leg")
+    print("  seat, back_panel, " + ", ".join(LEG_NAMES))
     print("exported: output/demo02/chair_normal.{glb,urdf,usda}")
 
 
