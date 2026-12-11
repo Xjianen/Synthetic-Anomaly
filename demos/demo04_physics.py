@@ -32,7 +32,8 @@ SETTLE_SECONDS = 3.0
 GRAVITY = -9.81        # m/s^2
 DENSITY = 700.0        # kg/m^3, generic wood-ish
 DROP = 0.02            # m, initial clearance so nothing starts interpenetrating
-MESH_DIR = "output/demo04/meshes"
+MESH_ROOT = "output/demo04/meshes"   # per-variant subdirs under here
+MESH_DIR = MESH_ROOT                # set per variant in settle_variant
 
 
 def load_parts(glb_path: str):
@@ -45,6 +46,14 @@ def load_parts(glb_path: str):
 
     Returns (parts, com, union_ext); parts: name/centroid/mass/vol/src/
     mesh/bmin/bmax.
+
+    Mesh files go to a UNIQUE per-variant subdirectory: MESH_DIR is set by
+    the caller (see settle_variant). Writing part_i.obj into one shared
+    directory across variants caused a real bug: MuJoCo resolves meshes by
+    path at compile time, and overwriting same-named OBJs between model
+    builds in one process let stale geometry leak into new models (variant
+    B assembled with variant C's old part_5.obj -> solver blow-up). Rule:
+    NEVER reuse file paths for engine-loaded assets across builds.
     """
     import trimesh
     os.makedirs(MESH_DIR, exist_ok=True)
@@ -141,6 +150,8 @@ def quat_to_mat(q) -> np.ndarray:
 def settle_variant(glb_path: str, out_json: str, variant: str) -> dict:
     import mujoco
 
+    global MESH_DIR
+    MESH_DIR = os.path.join(MESH_ROOT, variant)   # unique dir per variant
     parts, com, union_ext = load_parts(glb_path)
     total_mass = sum(p["mass"] for p in parts)
     print(f"[{variant}] {os.path.basename(glb_path)}: {len(parts)} parts, "
