@@ -39,11 +39,33 @@ objs = [o for o in bpy.context.scene.objects if o.type == "MESH"]
 if not objs:
     raise SystemExit("no meshes imported")
 
-# ---- glTF Y-up: rotate every object +90 deg about world X, then bake ----
-rot = mathutils.Matrix.Rotation(math.pi / 2, 4, "X")
-for o in objs:
-    o.matrix_world = rot @ o.matrix_world
-    bpy.context.view_layer.update()
+# NOTE: NO manual Y-up rotation here. Blender's glTF importer converts
+# Y-up -> Z-up on import already (verified with Blender 4.3: extents
+# after import are Z-tall, bottom at z=0). The old manual rotation was
+# a double-fix that tipped the objects over -- the camera then orbited
+# a lying-down object (looked like orbiting the wrong axis).
+
+# ---- materials: procedural wood + plastic palette per object ----
+# sand3d exports raw meshes without materials -> gray renders. Give
+# every object a deterministic colored material (hash of its name) so
+# part boundaries are VISIBLE in renders (part-level data needs it).
+import hashlib
+palette = [
+    (0.72, 0.55, 0.35), (0.45, 0.32, 0.20), (0.60, 0.48, 0.30),   # woods
+    (0.55, 0.58, 0.60), (0.35, 0.42, 0.50),                       # greys/blues
+    (0.70, 0.40, 0.30), (0.40, 0.52, 0.38),                       # rust/green
+]
+for i, o in enumerate(objs):
+    h = int(hashlib.md5(o.name.encode()).hexdigest(), 16)
+    col = palette[(h + i) % len(palette)]
+    mat = bpy.data.materials.new(name=f"m_{o.name[:40]}")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*col, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.65
+    o.data.materials.clear()
+    o.data.materials.append(mat)
 
 def frame_bounds():
     bb = []
@@ -72,6 +94,31 @@ if scene.render.engine == "CYCLES" and hasattr(scene, "cycles"):
 scene.render.resolution_x = 512
 scene.render.resolution_y = 512
 scene.render.film_transparent = True
+
+# ---- shadow-catcher ground: contact shadows, background stays transparent ----
+bpy.ops.mesh.primitive_plane_add(size=r * 6, location=(cx, cy, lo.z - 0.002))
+ground = bpy.context.active_object
+ground.name = "ground_shadow"
+if scene.render.engine == "CYCLES":
+    # native Cycles shadow catcher: material transparent + catches shadows
+    gmat = bpy.data.materials.new("shadow_only")
+    gmat.use_nodes = True
+    for n_ in list(gmat.node_tree.nodes):
+        if n_.type == "BSDF_PRINCIPLED":
+            gmat.node_tree.nodes.remove(n_)
+    trans = gmat.node_tree.nodes.new("ShaderNodeBsdfTransparent")
+    out_ = gmat.node_tree.nodes.get("Material Output")
+    gmat.node_tree.links.new(trans.outputs["BSDF"], out_.inputs["Surface"])
+    ground.data.materials.append(gmat)
+    ground.is_shadow_catcher = True
+else:
+    # EEVEE: plain light ground works well enough (solid backdrop)
+    gmat = bpy.data.materials.new("ground_plane")
+    gmat.use_nodes = True
+    b_ = gmat.node_tree.nodes.get("Principled BSDF")
+    if b_:
+        b_.inputs["Base Color"].default_value = (0.85, 0.85, 0.85, 1.0)
+    ground.data.materials.append(gmat)
 
 cam_data = bpy.data.cameras.new("cam")
 cam = bpy.data.objects.new("cam", cam_data)
