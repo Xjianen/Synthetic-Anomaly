@@ -82,17 +82,15 @@ def main():
     _save(out_root, "variant_B_misalign", obj_b, [rec_b],
           "back panel shifted; anomaly is the displacement itself (preserve)")
 
-    print("[variant C] remove both back legs (severity 0.9, combined)")
+    print("[variant C] remove: left_back_leg (severity 0.9, single-anomaly)")
     _fresh_scene()
-    obj_c = chair(without={"left_back_leg", "right_back_leg"})
-    rec_c1 = _rec("left_back_leg", "combined.multi", "remove", 0.9,
-                  "settle", {"route": "parameterized_rebuild"}, "demo03_C",
-                  extent="multi_part")
-    rec_c1.notes = "two legs gone -> chair must collapse in settle"
-    rec_c2 = _rec("right_back_leg", "structural.remove", "remove", 0.9,
-                  "settle", {"route": "parameterized_rebuild"}, "demo03_C")
-    _save(out_root, "variant_C_remove2", obj_c, [rec_c1, rec_c2],
-          "combined anomaly: two legs removed")
+    obj_c = chair(without={"left_back_leg"})
+    rec_c = _rec("left_back_leg", "structural.remove", "remove", 0.9,
+                 "settle", {"route": "parameterized_rebuild"}, "demo03_C")
+    rec_c.notes = ("single rear leg removed; back panel mass biases the CoM "
+                   "backward, so losing rear support is the toppling case")
+    _save(out_root, "variant_C_remove_rear", obj_c, [rec_c],
+          "single rear leg removed (single-anomaly rule: 1 sample = 1 part)")
 
     print("\nDone. Next: python demos/demo04_physics.py (MuJoCo settle + report)")
 

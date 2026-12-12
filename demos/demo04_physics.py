@@ -232,7 +232,7 @@ def main():
     os.makedirs("output/demo04", exist_ok=True)
     jobs = [
         ("variant_A_remove", "A_remove"),
-        ("variant_C_remove2", "C_remove2"),
+        ("variant_C_remove_rear", "C_remove_rear"),
         ("variant_B_misalign", "B_misalign"),
     ]
     for vid, tag in jobs:
@@ -246,8 +246,8 @@ def main():
     print("\nM1 verification (physics-honest expectations):")
     print("  A) 1 front leg removed: 3 legs = a stool; CoM sits near the")
     print("     support-triangle edge -> the SIMULATOR decides stand vs tip.")
-    print("  C) both back legs removed: CoM outside the support line ->")
-    print("     certain topple (large tilt_deg / com_drift).")
+    print("  C) 1 rear leg removed: back panel biases CoM backward; the")
+    print("     simulator decides stand-vs-tip across that support edge.")
     print("  B) misaligned back panel: small settle only, anomaly preserved.")
     print("  Lesson: 'missing part' != 'falls over'. The measured difference")
     print("  between the two is what our severity labels are made of.")

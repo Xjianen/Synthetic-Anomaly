@@ -1,0 +1,223 @@
+"""Physics library: settle + multi-layer report (M2).
+
+Key change vs demo04: multi-body support for fractures. Any geometry
+whose name ends with "_piece" becomes a SEPARATE free body (the freed
+fragment); everything else is welded into one rigid assembly. This is
+what makes "fracture" a physical event: the piece falls, the stump and
+the rest of the object react (tip / collapse).
+
+Everything is world-frame metres after glTF Y-up -> Z-up correction
+(glTF is Y-up; sand3d programs are Z-up at ground z=0).
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import List, Tuple
+
+import numpy as np
+
+TIMESTEP = 0.004
+SETTLE_SECONDS = 3.0
+GRAVITY = -9.81
+DENSITY = 700.0
+DROP = 0.005
+
+PIECE_SUFFIX = "_piece"
+STUMP_SUFFIX = "_stump"
+FREE_SUFFIXES = (PIECE_SUFFIX, STUMP_SUFFIX)
+
+
+def load_glb_parts(glb_path: str):
+    """-> [(name, trimesh in world metres Z-up, mass_kg)]. No disk writes."""
+    import trimesh
+    import numpy as np
+    scene = trimesh.load(glb_path, force="scene")
+    y2z = trimesh.transformations.rotation_matrix(np.pi / 2.0, [1.0, 0, 0])
+    parts = []
+    for node in scene.graph.nodes_geometry:
+        T, gname = scene.graph[node]
+        tm = scene.geometry[gname].copy()
+        if hasattr(tm, "to_mesh"):
+            tm = tm.to_mesh()
+        if tm is None or len(tm.faces) == 0:
+            continue
+        tm.apply_transform(T)
+        tm.apply_transform(y2z)
+        vol = abs(float(tm.volume)) if tm.is_watertight else 0.0
+        src = "watertight"
+        if vol < 1e-7:
+            vol = abs(float(tm.convex_hull.volume)); src = "convex_hull"
+        if vol < 1e-9:
+            vol = float(np.prod(tm.extents)); src = "bbox"
+        parts.append({"name": gname, "mesh": tm,
+                      "mass": vol * DENSITY, "src": src})
+    return parts
+
+
+def _clear_scene() -> None:
+    try:
+        import bpy
+        for ob in list(bpy.data.objects):
+            if ob.users_scene:
+                bpy.data.objects.remove(ob, do_unlink=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
+           seconds=SETTLE_SECONDS) -> dict:
+    """Run gravity settling. Returns the physics report dict.
+
+    Bodies: one welded assembly for non-piece parts + one free body per
+    <name>_piece part. Meshes are written to a UNIQUE mesh_dir (never
+    reuse paths across model builds -- see 2026-12-11 incident notes).
+    """
+    import mujoco
+    import trimesh
+
+    _clear_scene()
+    os.makedirs(mesh_dir, exist_ok=True)
+    parts = load_glb_parts(glb_path)
+    if not parts:
+        raise ValueError(f"no geometry in {glb_path}")
+
+    fixed = [p for p in parts if not p["name"].endswith(FREE_SUFFIXES)]
+    pieces = [p for p in parts if p["name"].endswith(FREE_SUFFIXES)]
+
+    # ---- welded assembly inertia about its CoM ----
+    total = sum(p["mass"] for p in fixed) or 1e-6
+    com = np.zeros(3)
+    for p in fixed:
+        com += p["mass"] * np.asarray(p["mesh"].centroid)
+    com /= total
+    rmax = max(float(np.linalg.norm(
+        np.asarray(p["mesh"].vertices) - com, axis=1).max()) for p in fixed)
+    i0 = max(total * rmax ** 2 / 6.0, 1e-7)
+
+    assets, geoms = [], []
+    for i, p in enumerate(fixed):
+        pos = np.asarray(p["mesh"].centroid) - com
+        name = f"m{i}"
+        tm = p["mesh"].copy()
+        tm.vertices = tm.vertices - np.asarray(p["mesh"].centroid)
+        tm.export(os.path.join(mesh_dir, f"{name}.obj"))
+        assets.append(f'<mesh name="{name}" file="{name}.obj"/>')
+        geoms.append(f'<geom type="mesh" mesh="{name}" '
+                     f'pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" '
+                     f'friction="0.8 0.005 0.0001" solref="0.01 1"/>')
+    body_pos = com + np.array([0, 0, DROP])
+    xml_core = f"""
+    <body name="assembly" pos="{body_pos[0]:.5f} {body_pos[1]:.5f} {body_pos[2]:.5f}">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="{total:.4f}" diaginertia="{i0:.6f} {i0:.6f} {i0:.6f}"/>
+      {''.join(geoms)}
+    </body>"""
+    body_count = 1
+
+    for p in pieces:
+        i = len(assets)
+        name = f"m{i}"
+        tm = p["mesh"].copy()
+        c = np.asarray(tm.centroid)
+        tm.vertices = tm.vertices - c
+        tm.export(os.path.join(mesh_dir, f"{name}.obj"))
+        assets.append(f'<mesh name="{name}" file="{name}.obj"/>')
+        rm = max(float(np.linalg.norm(tm.vertices, axis=1).max()), 0.02)
+        mass = max(p["mass"], 1e-4)
+        body_count += 1
+        pos = c + np.array([0, 0, DROP])
+        kind = "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"
+        xml_core += f"""
+    <body name="free_{p['name']}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="{mass:.4f}"
+                diaginertia="{mass*rm**2/6:.6f} {mass*rm**2/6:.6f} {mass*rm**2/6:.6f}"/>
+      <geom type="mesh" mesh="{name}" friction="0.8 0.005 0.0001" solref="0.01 1"/>
+    </body>"""
+
+    xml = f"""
+<mujoco model="settle">
+  <compiler meshdir="{os.path.abspath(mesh_dir)}" angle="radian"/>
+  <asset>{''.join(assets)}</asset>
+  <option timestep="{timestep}" gravity="0 0 {GRAVITY}"/>
+  <worldbody>
+    <geom name="ground" type="plane" size="10 10 1" friction="0.8 0.005 0.0001"/>
+    {xml_core}
+  </worldbody>
+</mujoco>"""
+
+    model = mujoco.MjModel.from_xml_string(xml)
+    data = mujoco.MjData(model)
+    steps = int(seconds / timestep)
+    for _ in range(steps):
+        mujoco.mj_step(model, data)
+
+    def quat_to_mat(q):
+        w, x, y, z = (float(v) for v in q)
+        return np.array([
+            [1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y)],
+            [2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x)],
+            [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)]])
+
+    ke = float(data.energy[1])
+    bid = model.body("assembly").id
+    pos = data.xpos[bid].copy()
+    R = quat_to_mat(data.xquat[bid])
+    tilt = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
+    drift = float(np.linalg.norm(pos[:2] - com[:2]) * 1000)
+
+    part_rows = []
+    for p in fixed:
+        final = pos + R @ (np.asarray(p["mesh"].centroid) - com)
+        part_rows.append({
+            "name": p["name"], "mass_kg": round(p["mass"], 3),
+            "displacement_mm": round(float(np.linalg.norm(
+                final - np.asarray(p["mesh"].centroid)) * 1000), 1),
+            "piece": False})
+
+    piece_fell = []
+    for p in pieces:
+        pid = model.body(f"free_{p['name']}").id
+        ppos = data.xpos[pid].copy()
+        fell = float(np.linalg.norm(ppos - np.asarray(p["mesh"].centroid)) * 1000)
+        piece_fell.append(fell)
+        part_rows.append({
+            "name": p["name"], "mass_kg": round(p["mass"], 3),
+            "displacement_mm": round(fell, 1), "piece": True,
+            "kind": "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"})
+
+    max_disp = max((r["displacement_mm"] for r in part_rows), default=0.0)
+    stump_stay = [r for r in part_rows if r.get("kind") == "stump"]
+    stump_stayed = (all(r["displacement_mm"] < 50.0 for r in stump_stay)
+                    if stump_stay else None)
+    report = {
+        "glb": glb_path,
+        "n_bodies": body_count,
+        "total_mass_kg": round(total + sum(p["mass"] for p in pieces), 3),
+        "settle_seconds": seconds,
+        "final_kinetic_energy_j": round(ke, 6),
+        "converged": bool(ke < 5e-3),
+        "tilt_deg": round(tilt, 1),
+        "com_drift_xy_mm": round(drift, 1),
+        "tipped": bool(tilt > 25.0 or drift > 120.0),
+        "piece_fell_mm": [round(v, 1) for v in piece_fell],
+        "max_part_displacement_mm": round(max_disp, 1),
+        "stump_stayed": stump_stayed,
+        "parts": part_rows,
+    }
+    return report
+
+
+def update_record_with_report(rec, report: dict) -> None:
+    rec.measured = {
+        "converged": report["converged"],
+        "tilt_deg": report["tilt_deg"],
+        "com_drift_xy_mm": report["com_drift_xy_mm"],
+        "tipped": report["tipped"],
+        "piece_fell_mm": report.get("piece_fell_mm"),
+        "stump_stayed": report.get("stump_stayed"),
+        "max_part_displacement_mm": report["max_part_displacement_mm"],
+        "total_mass_kg": report["total_mass_kg"],
+    }
+    rec.status = "settled"
