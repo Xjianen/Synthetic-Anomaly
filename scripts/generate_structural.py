@@ -71,15 +71,26 @@ NO_FRACTURE = {
 
 
 def _fresh_scene() -> None:
-    """Clear bpy scene: in-process rebuilds otherwise rename parts
-    (seat.001 ...) and poison the part_name->label mapping."""
+    """Official scene reset between variants.
+
+    Replaces the hand-rolled bpy loop: without a full reset, in-process
+    rebuilds rename meshes (seat.001, ..._stump.002) -- which broke the
+    _stump/_piece free-body detection on the server batch (2026-12-12:
+    fracture moderate/severe samples had their stumps WELDED back into
+    the assembly because 'left_back_leg_stump.002' does not end with
+    '_stump'). s3d.empty_scene() resets the bpy file AND sand3d's
+    internal guard/unit state.
+    """
     try:
-        import bpy
-        for ob in list(bpy.data.objects):
-            if ob.users_scene:
-                bpy.data.objects.remove(ob, do_unlink=True)
-    except Exception:  # noqa: BLE001
-        pass
+        s3d.empty_scene()
+    except AttributeError:                     # very old sand3d
+        try:
+            import bpy
+            for ob in list(bpy.data.objects):
+                if ob.users_scene:
+                    bpy.data.objects.remove(ob, do_unlink=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _export_normal(category: str, out_root: str) -> str:

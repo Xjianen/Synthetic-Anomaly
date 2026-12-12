@@ -47,19 +47,22 @@ def _rec(part, category, operator, severity, intent, args, sid, extent="whole_pa
 
 
 def _fresh_scene():
-    """Clear the bpy scene so every variant starts with clean part names.
+    """Reset to a clean scene between variants (s3d.empty_scene).
 
-    Without this, rebuilding the chair three times in one process makes
-    Blender rename duplicates (seat.001, seat.002 ...) -- which would
-    poison the part_name = label anchor mapping.
+    Without it, rebuilding in one process renames meshes (seat.001,
+    seat.002 ...) -- poisoning the part_name = label anchor mapping AND
+    the _stump/_piece free-body detection in physics.
     """
     try:
-        import bpy
-        for ob in list(bpy.data.objects):
-            if ob.users_scene:
-                bpy.data.objects.remove(ob, do_unlink=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"    (scene clear skipped: {e})")
+        s3d.empty_scene()
+    except AttributeError:
+        try:
+            import bpy
+            for ob in list(bpy.data.objects):
+                if ob.users_scene:
+                    bpy.data.objects.remove(ob, do_unlink=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"    (scene clear skipped: {e})")
 
 
 def main():

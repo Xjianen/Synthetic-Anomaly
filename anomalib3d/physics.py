@@ -28,6 +28,19 @@ STUMP_SUFFIX = "_stump"
 FREE_SUFFIXES = (PIECE_SUFFIX, STUMP_SUFFIX)
 
 
+def _clean_name(raw: str) -> str:
+    """Strip Blender duplicate suffixes: 'seat.013' -> 'seat',
+    'left_back_leg_stump.002' -> 'left_back_leg_stump'.
+
+    Second line of defence after s3d.empty_scene(): if any suffix ever
+    slips through, the weld/free classification still works.
+    """
+    base, sep, tail = raw.rpartition(".")
+    if sep and tail.isdigit():
+        return base
+    return raw
+
+
 def load_glb_parts(glb_path: str):
     """-> [(name, trimesh in world metres Z-up, mass_kg)]. No disk writes."""
     import trimesh
@@ -50,7 +63,8 @@ def load_glb_parts(glb_path: str):
             vol = abs(float(tm.convex_hull.volume)); src = "convex_hull"
         if vol < 1e-9:
             vol = float(np.prod(tm.extents)); src = "bbox"
-        parts.append({"name": gname, "mesh": tm,
+        parts.append({"name": _clean_name(gname), "raw_name": gname,
+                      "mesh": tm,
                       "mass": vol * DENSITY, "src": src})
     return parts
 
@@ -171,7 +185,8 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
     for p in fixed:
         final = pos + R @ (np.asarray(p["mesh"].centroid) - com)
         part_rows.append({
-            "name": p["name"], "mass_kg": round(p["mass"], 3),
+            "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
+            "mass_kg": round(p["mass"], 3),
             "displacement_mm": round(float(np.linalg.norm(
                 final - np.asarray(p["mesh"].centroid)) * 1000), 1),
             "piece": False})
@@ -183,7 +198,8 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         fell = float(np.linalg.norm(ppos - np.asarray(p["mesh"].centroid)) * 1000)
         piece_fell.append(fell)
         part_rows.append({
-            "name": p["name"], "mass_kg": round(p["mass"], 3),
+            "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
+            "mass_kg": round(p["mass"], 3),
             "displacement_mm": round(fell, 1), "piece": True,
             "kind": "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"})
 
