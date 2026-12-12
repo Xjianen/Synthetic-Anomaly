@@ -1,7 +1,10 @@
 """Anomaly records: generation-time labels for part-level 3D anomalies.
 
-Every operator call returns an AnomalyRecord. Together the records form the
-sample's label set -- no post-hoc geometric analysis needed.
+Every operator call returns an AnomalyRecord. SINGLE-ANOMALY RULE: one
+sample carries exactly one record (one part x one L1 subtype x one
+parameter set) -- enforced by SampleManifest.
+
+Taxonomy: see docs/anomaly_taxonomy.md (GB/T 15757 x MPAS x physics).
 """
 from __future__ import annotations
 
@@ -12,13 +15,28 @@ from dataclasses import dataclass, field, asdict
 from typing import Any, Optional
 
 
+# L1 damage modes. Codes anchor to GB/T 15757-2002 (eqv ISO 8785:1998)
+# section numbers where applicable; structural/articulation are ours.
 CATEGORIES = {
-    "structural": ["fracture", "detach", "remove", "deform", "misalign"],
-    "surface": ["scratch", "dent", "rust", "stain"],
+    # surface imperfections (GB/T 15757 section 4)
+    "surface.recession": ["groove.4.1.1", "scratch.4.1.2", "crack.4.1.3",
+                          "pore.4.1.4", "blowhole.4.1.5", "shrinkage.4.1.6",
+                          "fissure.4.1.7", "wane.4.1.8",
+                          "buckle_concave.4.1.9", "dent.4.1.10"],
+    "surface.raising": ["wart.4.2.1", "blister.4.2.2", "buckle_convex.4.2.3",
+                        "scale.4.2.4", "inclusion.4.2.5", "burr.4.2.6",
+                        "flash.4.2.7", "deposits.4.2.8"],
+    "surface.combined": ["crater.4.3.1", "lap.4.3.2", "scoring.4.3.3",
+                         "chip_rest.4.3.4"],
+    "surface.area": ["skidding.4.4.1", "erosion.4.4.2", "corrosion.4.4.3",
+                     "pitting.4.4.4", "crazing.4.4.5", "spot.4.4.6",
+                     "discoloration.4.4.7", "streak.4.4.8", "flaking.4.4.9"],
+    # whole-part damage (ours)
+    "structural": ["fracture", "remove", "misalign", "deform"],
+    # joint-level damage (ours)
     "articulation": ["overtravel", "axis_skew", "jam"],
-    "material": ["color_shift", "texture_anomaly"],
+    # physics-measured states (labels only; produced by settle outcomes)
     "physical_state": ["float", "tilt", "collapse"],
-    "combined": ["multi"],
 }
 
 PHYSICAL_INTENTS = ("settle", "preserve", "repair")
@@ -77,16 +95,36 @@ class AnomalyRecord:
 
 @dataclass
 class SampleManifest:
-    """Manifest for one generated anomaly sample (meshes + labels + physics)."""
+    """Manifest for one generated anomaly sample (meshes + labels + physics).
+
+    SINGLE-ANOMALY RULE: exactly one AnomalyRecord per sample. save() and
+    validate() enforce it -- multi-anomaly outputs are rejected at the
+    schema layer so the LLM loop can never silently produce them.
+    """
 
     sample_id: str = ""
     source_program: str = ""            # path to the .py sand3d program
     edited_program: str = ""            # path to the edited .py program
-    records: list = field(default_factory=list)   # list[AnomalyRecord]
+    records: list = field(default_factory=list)   # list[AnomalyRecord], len==1
     physics_report: dict = field(default_factory=dict)
     artifacts: dict = field(default_factory=dict)  # glb/urdf/usda/render paths
 
+    MAX_RECORDS = 1
+
+    def validate(self) -> list[str]:
+        errs = []
+        n = len(self.records)
+        if n == 0:
+            errs.append("single-anomaly rule: no record (expected exactly 1)")
+        elif n > self.MAX_RECORDS:
+            errs.append(f"single-anomaly rule violated: {n} records "
+                        f"(max {self.MAX_RECORDS}); split into separate samples")
+        return errs
+
     def save(self, path: str) -> None:
+        errs = self.validate()
+        if errs:
+            raise ValueError("; ".join(errs))
         with open(path, "w", encoding="utf-8") as f:
             json.dump({
                 "sample_id": self.sample_id,

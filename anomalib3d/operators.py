@@ -1,28 +1,49 @@
-"""Physics-informed anomaly operators over sand3d. v0.1 -- Day 1 baseline.
+"""Physics-informed anomaly operators over sand3d. v0.2.
 
 Design contract for every operator:
-  input : a named part (or part list) from a sand3d program's scene
-  output: the edited object  +  an AnomalyRecord (the ground-truth label)
-  side effect: never silently fix anything -- physics is MuJoCo's job
+  input : a named part from a sand3d program's scene (+ typed parameters)
+  output: (edited object, AnomalyRecord)  -- the record IS the label
+  SINGLE-ANOMALY RULE: one operator call per sample; composition inside
+  a call is fine (crater = dent + bump), two calls is two samples.
 
-v0.1 scope (no LLM yet, operators are called by hand / by spec):
-  remove     -- structural removal, optionally keeps the socket trace
-  misalign   -- rigid offset of a part in a given direction
-  detach     -- free a part from its joint (joint kind="free"), drop later
-  overtravel -- put a joint beyond its declared range (articulation anomaly)
+v0.2 surface operators implement GB/T 15757 surface imperfection types
+using MPAS-style primitives (0D point / 1D path / 2D plane region /
+3D field) mapped onto sand3d edits:
+  dent      GB/T 4.1.10 窝陷    0D/2D   s3d.dent(points, r, depth)
+  scratch   GB/T 4.1.2  擦痕    1D      V-profile tool cut along a path
+  bump      GB/T 4.2.1  树瘤    0D      displace(amount, size, fade)
+  corrode   GB/T 4.4.3  腐蚀    3D      displace(noise) field
+  fracture  structural 断裂     2D      split at a section, freed piece settles
+  remove / misalign / overtravel kept from v0.1 (record + rebuild params)
 
-Later versions add: fracture (stress-section cut), deform (material modes),
-surface_defect. These need edge/frame work and land in v0.2.
+sand3d 1.7 signatures used (verified against docs/api.md):
+  dent(ob, points, r, depth, *, coords="local")
+  displace(ob, amount, size, noise='perlin', octaves=1, seed=0,
+           direction='normal', fade=None, *, faces=None, coords='local', step=None)
+  cut(ob, *tools);  split(ob, frame, keep='above')
+  local(ob, x, y, z, rx=0, ry=0, rz=0) -> Frame
+  extrude(name, profile, h=None, ..., on=None)
+  transform(ob, x=0, y=0, z=0, ...);  pose(ob, value, joint=None)
 """
 from __future__ import annotations
 
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence
 
 import sand3d as s3d
 
 from .records import AnomalyRecord
 
-__all__ = ["remove", "misalign", "detach", "overtravel"]
+__all__ = ["remove", "misalign", "overtravel", "fracture",
+           "dent", "scratch", "bump", "corrode"]
+
+
+def _rec(part, category, operator, severity, intent, args,
+         extent="local_surface"):
+    return AnomalyRecord(
+        part_name=part, category=category, operator=operator,
+        severity=severity, extent=extent, physical_intent=intent,
+        operator_args=args,
+    )
 
 
 def _finish(rec: AnomalyRecord, edited, status: str = "applied") -> tuple:
@@ -33,135 +54,149 @@ def _finish(rec: AnomalyRecord, edited, status: str = "applied") -> tuple:
     return edited, rec
 
 
-def remove(
-    part: str,
-    *,
-    sample_id: str = "",
-    severity: float = 0.5,
-    keep_socket: bool = True,
-    scene: Optional[object] = None,
-) -> tuple:
-    """Structural removal of a named part.
+# ---------------------------------------------------------------- structural
 
-    keep_socket=True keeps mounting traces (holes / interface stubs) on the
-    remaining parts -- the physical world leaves marks when a part is missing.
-    In v0.1 `keep_socket` only avoids also removing explicitly-shared subparts;
-    real socket geometry lands with v0.2 `seat`-based carving.
+def remove(part: str, *, severity: float = 0.5, keep_socket: bool = True) -> tuple:
+    """structural.remove: omit the named part at rebuild time.
 
-    The scene argument is optional: sand3d parts live in a global bpy scene,
-    so we locate the object by name.
+    The actual geometry edit is a REBUILD PARAMETER (chair(without={part}))
+    applied by the caller/compilation step; the operator returns the record
+    and a params dict the orchestrator merges into the program call.
     """
-    rec = AnomalyRecord(
-        sample_id=sample_id,
-        part_name=part,
-        category="structural.remove",
-        operator="remove",
-        severity=severity,
-        extent="whole_part",
-        physical_intent="settle",      # whatever lost support should fall
-        operator_args={"keep_socket": keep_socket},
-    )
-    if scene is None:
-        scene = s3d._env().scene if hasattr(s3d, "_env") else None
-    # sand3d objects are named; deletion goes through the bpy scene.
-    import bpy  # local import: only valid inside a sand3d/bpy runtime
-    obj = bpy.data.objects.get(part)
-    if obj is None:
-        raise KeyError(f"part '{part}' not found in scene -- names are the anchors")
-    if keep_socket:
-        # v0.1: remove the object itself, keep children/peers untouched.
-        bpy.data.objects.remove(obj, do_unlink=True)
-    else:
-        bpy.data.objects.remove(obj, do_unlink=True)
-    return _finish(rec, None)
+    rec = _rec(part, "structural.remove", "remove", severity, "settle",
+               {"keep_socket": keep_socket}, extent="whole_part")
+    params = {"without": [part]}
+    rec.operator_args["rebuild_params"] = params
+    return _finish(rec, params)
 
 
-def misalign(
-    part: str,
-    *,
-    offset: tuple = (0.0, 0.0, 20.0),
-    sample_id: str = "",
-    severity: float = 0.5,
-) -> tuple:
-    """Rigid misplacement of a part (structural.misalign).
+def misalign(part: str, offset=(0.0, 0.0, 20.0), *, severity: float = 0.5) -> tuple:
+    """structural.misalign: rigid displacement of a part; preserve intent.
 
-    offset is in millimetres along (x, y, z) of the part's parent frame.
-    This is the "moved but still attached" anomaly: a shifted drawer, a
-    skewed table leg. Physical check will later report penetration vs peers.
+    Returns the record + rebuild params (shifts route, so the part keeps
+    its name and its placement is a parent-level transform).
     """
-    rec = AnomalyRecord(
-        sample_id=sample_id,
-        part_name=part,
-        category="structural.misalign",
-        operator="misalign",
-        severity=severity,
-        extent="whole_part",
-        physical_intent="preserve",   # misalignment is the anomaly itself
-        operator_args={"offset": list(offset)},
-    )
-    edited = s3d.at(part if isinstance(part, str) else part,
-                    x=offset[0], y=offset[1], z=offset[2])
-    # s3d.at returns a moved copy/reference of the part.
+    rec = _rec(part, "structural.misalign", "misalign", severity, "preserve",
+               {"offset_mm": list(offset)}, extent="whole_part")
+    params = {"shifts": {part: list(offset)}}
+    rec.operator_args["rebuild_params"] = params
+    return _finish(rec, params)
+
+
+def overtravel(joint_name: str, extra_deg: float = 25.0, *,
+               severity: float = 0.5) -> tuple:
+    """articulation.overtravel: joint value beyond its declared range.
+
+    Record-only in v0.2 (pose application happens at export in the
+    orchestrator; pose() itself would raise out-of-range, which is the
+    anomaly point -- the URDF carries the violated state).
+    """
+    rec = _rec(joint_name, "articulation.overtravel", "overtravel", severity,
+               "preserve", {"extra_deg": extra_deg}, extent="point")
+    return _finish(rec, {"pose_override": (joint_name, extra_deg)})
+
+
+def fracture(part: str, at: str = "weak_section", style: str = "brittle",
+             severity: float = 0.5) -> tuple:
+    """structural.fracture: split the part at a section; freed piece settles.
+
+    at: 'weak_section' (v0.2: 35% height heuristic; v0.3: minimal
+        cross-section scan) or an explicit (x, y, z).
+    style: brittle (flat cut) | splinter (zigzag) | tear (rough) --
+    v0.2 cuts flat; style affects the cut profile in v0.3.
+    Extent whole_part: one damage event; stump + freed piece share the mask.
+    """
+    rec = _rec(part, "structural.fracture", "fracture", severity, "settle",
+               {"at": at, "style": style}, extent="whole_part")
+    params = {"fracture": {"part": part, "at": at, "style": style,
+                           "fraction": 0.35 if at == "weak_section" else None}}
+    rec.operator_args["rebuild_params"] = params
+    return _finish(rec, params)
+
+
+# ------------------------------------------------------------------ surface
+
+def dent(part, at=(0.0, 0.0), r: float = 30.0, depth: float = 8.0,
+         *, world: bool = False, severity: float = 0.5) -> tuple:
+    """surface.recession.dent.4.1.10 (窝陷): press a hollow at a point.
+
+    at: (x, y) in the part's local frame; r: hollow radius (mm);
+    depth: press depth (mm) -> GB/T SIMd; keep SIM fields for the label.
+    """
+    pts = [(at[0], at[1], 0.0)]
+    edited = s3d.dent(part, pts, r, depth,
+                      coords="parent" if world else "local")
+    name = getattr(part, "name", None) or str(part)
+    rec = _rec(name, "surface.recession.dent.4.1.10", "dent", severity,
+               "preserve",
+               {"at": list(at), "r": r, "depth_mm": depth,
+                "SIMd_mm": depth, "SIM_rad_mm": r},
+               extent="local_surface")
     return _finish(rec, edited)
 
 
-def detach(
-    part: str,
-    *,
-    drop: bool = True,
-    sample_id: str = "",
-    severity: float = 0.6,
-) -> tuple:
-    """Free a part from its assembly/joint so gravity can act on it.
+def scratch(part, path, width: float = 2.0, depth: float = 1.5,
+            *, severity: float = 0.5) -> tuple:
+    """surface.recession.scratch.4.1.2 (擦痕): thin groove along a 1D path.
 
-    v0.1 implementation: re-declare the part's joint as kind="free". The
-    part stays geometrically in place until the physics stage runs settle;
-    MuJoCo then drops it. The AnomalyRecord keeps intent="settle".
-
-    drop=False -> physical_intent="preserve" (floating detached part, the
-    anomaly is the float itself).
+    path: [(x, y), ...] on the part's face (local frame). v0.2 builds a
+    thin V-profile tool per segment and cuts it out (1D MPAS primitive).
+    depth -> GB/T SIMd; path length -> SIMa approximation.
     """
-    rec = AnomalyRecord(
-        sample_id=sample_id,
-        part_name=part,
-        category="structural.detach",
-        operator="detach",
-        severity=severity,
-        extent="whole_part",
-        physical_intent="settle" if drop else "preserve",
-        operator_args={"drop": drop},
-    )
-    # sand3d joint re-declaration: joints are matched by (name, child part).
-    # v0.1 assumes the convention "<part>_joint"; v0.2 introspects the
-    # assembly's joint table instead.
-    joint_name = f"{part}_joint"
-    edited = s3d.joint(joint_name, part, kind="free")
+    name = getattr(part, "name", None) or str(part)
+    tool_profile = s3d.poly([(0, 0), (width / 2, -depth), (width, 0)])
+    tools = []
+    for (x0, y0), (x1, y1) in zip(path[:-1], path[1:]):
+        seg_len = max(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5, 1.0)
+        import math
+        angle = math.degrees(math.atan2(y1 - y0, x1 - x0))
+        tools.append(s3d.extrude(
+            f"scratch_tool_{name}", tool_profile, h=2,
+            on=s3d.local(part, x=(x0 + x1) / 2, y=(y0 + y1) / 2, z=0,
+                         rz=angle)))
+    edited = s3d.cut(part, *tools)
+    approx_len = sum(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+                     for (x0, y0), (x1, y1) in zip(path[:-1], path[1:]))
+    rec = _rec(name, "surface.recession.scratch.4.1.2", "scratch", severity,
+               "preserve",
+               {"path": [list(p) for p in path], "width_mm": width,
+                "SIMd_mm": depth, "SIMa_mm": round(approx_len, 1)},
+               extent="line")
     return _finish(rec, edited)
 
 
-def overtravel(
-    joint_name: str,
-    *,
-    extra_deg: float = 25.0,
-    sample_id: str = "",
-    severity: float = 0.5,
-) -> tuple:
-    """Articulation anomaly: drive a joint beyond its declared range.
+def bump(part, at=(0.0, 0.0), r: float = 25.0, height: float = 6.0,
+         *, seed: int = 7, severity: float = 0.5) -> tuple:
+    """surface.raising.wart.4.2.1 (树瘤): localized raised lump.
 
-    pose() itself would raise on out-of-range values, which is exactly what
-    we want to bypass here: the anomaly is the violation of the declared
-    range. v0.1 computes the overtravel angle and records it; the pose is
-    applied during export (URDF carries the violated state).
+    displace(amount=height, size=2r, fade) in the region around `at`.
+    height -> GB/T SIMh.
     """
-    rec = AnomalyRecord(
-        sample_id=sample_id,
-        part_name=joint_name,
-        category="articulation.overtravel",
-        operator="overtravel",
-        severity=severity,
-        extent="point",
-        physical_intent="preserve",
-        operator_args={"extra_deg": extra_deg},
-    )
-    edited = s3d.pose(joint_name, extra_deg)
+    name = getattr(part, "name", None) or str(part)
+    edited = s3d.displace(part, amount=height, size=r * 2, seed=seed,
+                          fade=(0, r * 2))
+    rec = _rec(name, "surface.raising.wart.4.2.1", "bump", severity,
+               "preserve",
+               {"at": list(at), "r": r, "SIMh_mm": height, "seed": seed},
+               extent="local_surface")
+    return _finish(rec, edited)
+
+
+def corrode(part, strength: float = 0.5, *, seed: int = 0,
+            severity: float = None) -> tuple:
+    """surface.area.corrosion.4.4.3 (腐蚀): 3D noise-field damage.
+
+    3D MPAS primitive: perlin displace across the part, amplitude by
+    strength; severity defaults to strength. Rusty material in v0.3.
+    """
+    name = getattr(part, "name", None) or str(part)
+    sev = severity if severity is not None else strength
+    amount = 4.0 * strength                  # mm max displacement
+    edited = s3d.displace(part, amount=amount, size=12.0, octaves=3,
+                          seed=seed)
+    rec = _rec(name, "surface.area.corrosion.4.4.3", "corrode", sev,
+               "preserve",
+               {"strength": strength, "amount_mm": amount, "seed": seed,
+                "SIMd_mm": amount},
+               extent="partial")
     return _finish(rec, edited)
