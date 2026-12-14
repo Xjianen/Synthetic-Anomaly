@@ -26,7 +26,7 @@ from typing import Optional
 
 from .records import AnomalyRecord, SampleManifest
 
-MAX_ITERATIONS = 5
+MAX_ITERATIONS = 6
 
 SYSTEM_PROMPT = """You are a 3D anomaly synthesis engineer. You control a
 library of physics-informed anomaly operators applied to named parts of a
@@ -61,7 +61,23 @@ RULES:
    remove(part) -- no params
    misalign(part, offset=[x,y,z] in mm)
    fracture(part, frac=<0.2..0.8>, style="brittle")
-7. Severity guidance (structural):
+7. FRACTURE PHYSICS (read before choosing frac):
+   VERTICAL parts (a leg / panel / door -- the cut frees the fragment
+   BELOW the cut, named <part>_stump): the stump already stands on the
+   ground, so it will NOT fall; piece_fell_mm stays ~0 no matter how you
+   change frac. The severe consequence is the CORNER DROPPING (tipped /
+   tilt_deg / com_drift_xy_mm), which only happens if the remaining
+   structure loses balance. If fracture at several fracs does not tip
+   the object, switch operator to remove (which removes all support from
+   that corner) -- do not repeat the same fracture params.
+   HORIZONTAL boards (a seat / tabletop / shelf): frac = width the stump
+   keeps; LOW frac (0.2) frees a large chunk that falls far (severe),
+   HIGH frac (0.8) frees a small corner chunk (mild).
+8. The report may contain "_your_previous_calls": a list of your own
+   exact calls so far, each with its physics outcome. NEVER repeat a
+   call you already made: same operator + same part + same params will
+   produce the identical result. Change something every time.
+9. Severity guidance (structural):
    severe  : damage on a support part SHOULD show physical consequence
              (tipped, or the freed fragment fell / the corner dropped)
    moderate: some consequence, toppling either way
@@ -344,8 +360,21 @@ def generate_anomaly(
     report = None
     parse_retries_left = 1     # one bounded retry for malformed replies
     for it in range(MAX_ITERATIONS):
-        # the report the LLM sees: physics outcome + last error feedback
+        # the report the LLM sees: physics outcome + mistake feedback +
+        # its own call history (so it never re-invents the same choice)
         llm_report = dict(report) if report else None
+        if llm_report is not None and logs:
+            llm_report["_your_previous_calls"] = [
+                {"iteration": l.iteration,
+                 "call": {k: l.call.get(k) for k in
+                          ("operator", "part", "params", "reasoning")},
+                 "result": {"tipped": (l.outcome.get("report") or {}).get("tipped"),
+                            "tilt_deg": (l.outcome.get("report") or {}).get("tilt_deg"),
+                            "piece_fell_mm": (l.outcome.get("report") or {}).get("piece_fell_mm"),
+                            "com_drift_xy_mm": (l.outcome.get("report") or {}).get("com_drift_xy_mm"),
+                            "gates_pass": (l.outcome.get("gates") or {}).get("_all_pass")},
+                 "error": l.error}
+                for l in logs if l.call]
         try:
             call = llm.decide(spec, llm_report)
             parse_retries_left = 1            # a good call resets the budget
@@ -365,6 +394,21 @@ def generate_anomaly(
                 continue
             break                            # budget spent, give up
         log = IterationLog(iteration=it, call=call)
+
+        # REPETITION GUARD: identical (operator, part, params) always
+        # yields identical physics -- reject + feed back immediately
+        def _key(c):
+            return (c.get("operator"), c.get("part"),
+                    json.dumps(c.get("params") or {}, sort_keys=True))
+        prior = {i: _key(l.call) for i, l in enumerate(logs) if l.call}
+        if _key(call) in prior.values():
+            log.error = ("repeat call: you already made this exact call "
+                         "(same operator+part+params -> identical result); "
+                         "change the operator, the part, or the params")
+            logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
+            continue
 
         if call.get("operator") == "accept":
             # ACCEPT HOLE FIX: LLM may only accept when the CURRENT report
