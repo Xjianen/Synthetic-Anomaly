@@ -96,20 +96,31 @@ def overtravel(joint_name: str, extra_deg: float = 25.0, *,
     return _finish(rec, {"pose_override": (joint_name, extra_deg)})
 
 
-def fracture(part: str, at: str = "weak_section", style: str = "brittle",
-             severity: float = 0.5) -> tuple:
-    """structural.fracture: split the part at a section; freed piece settles.
+def fracture(part: str, frac: float = 0.35, at: str = "weak_section",
+             style: str = "brittle", *, severity: float = 0.5) -> tuple:
+    """structural.fracture: split the part at a section; freed fragment settles.
 
-    at: 'weak_section' (v0.2: 35% height heuristic; v0.3: minimal
-        cross-section scan) or an explicit (x, y, z).
+    frac (0.2..0.8, clamped): cut location along the part --
+      vertical parts (legs/panels/doors): cut height as a fraction of
+        part height from the BOTTOM; higher cut = more severe
+        (0.25 mild, 0.5 moderate, 0.75 severe)
+      horizontal boards (seat/tabletop/shelf/plinth): fraction of the
+        width the stump KEEPS; less kept = more severe.
+    at: 'weak_section' (kept for record compat; zoo rebuilds by frac) or
+        an explicit (x, y, z).
     style: brittle (flat cut) | splinter (zigzag) | tear (rough) --
     v0.2 cuts flat; style affects the cut profile in v0.3.
     Extent whole_part: one damage event; stump + freed piece share the mask.
+
+    Returns rebuild params in the ZOO convention: {"fractures": {part: frac}}
+    (build_variant reads exactly this key).
     """
+    if frac is None:
+        frac = 0.35
+    frac = min(max(float(frac), 0.2), 0.8)
     rec = _rec(part, "structural.fracture", "fracture", severity, "settle",
-               {"at": at, "style": style}, extent="whole_part")
-    params = {"fracture": {"part": part, "at": at, "style": style,
-                           "fraction": 0.35 if at == "weak_section" else None}}
+               {"frac": frac, "at": at, "style": style}, extent="whole_part")
+    params = {"fractures": {part: frac}}
     rec.operator_args["rebuild_params"] = params
     return _finish(rec, params)
 

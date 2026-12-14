@@ -1,0 +1,251 @@
+"""demo06 -- the REAL closed loop, end to end, multi-category.
+
+This is the pipe we promised:
+  spec (category, part?, severity)
+      -> LLM picks ONE operator + params        [MockLLM offline | GLM-4.6V]
+      -> zoo rebuild -> GLB                     (sand3d, deterministic)
+      -> physics settle                         (MuJoCo multi-body)
+      -> gates G1/G2/G3                         (physics-honest)
+      -> if fail: report -> back to the LLM     (adjust params/operator)
+      -> pass -> manifest saved (single record)
+      -> optional: Blender render of the kept sample
+
+Difference vs demo05: the full zoo (5 categories), the fixed physics
+library (anomalib3d.physics.settle), real LLM support, and per-spec
+workdirs so nothing collides.
+
+Usage (server):
+    # offline, no LLM service needed (MockLLM -- deterministic):
+    python demos/demo06_closed_loop_real.py
+
+    # real LLM (GLM-4.6V on 172.31.226.66:8001):
+    export ANOMALY_LLM_BASE_URL=http://172.31.226.66:8001/v1
+    export ANOMALY_LLM_MODEL=glm-4.6v-106b-awq
+    python demos/demo06_closed_loop_real.py --llm real
+
+    # options:
+    python demos/demo06_closed_loop_real.py --llm real --severe \
+        --render --samples 8
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, ROOT)
+
+import sand3d as s3d  # noqa: E402
+
+from anomalib3d.loop import (AnomalySpec, MockLLM,  # noqa: E402
+                             OpenAICompatLLM, generate_anomaly)
+from anomalib3d import physics as phys  # noqa: E402
+from samples import zoo  # noqa: E402
+
+# fracture fraction guidance shown to the LLM (matches _helpers semantics)
+FRAC_GUIDE = ("fracture params: for vertical parts (legs/panels/doors) "
+              "'frac' is the cut height as a fraction of part height "
+              "(higher cut = more severe: 0.25 mild, 0.5 moderate, 0.75 "
+              "severe); for horizontal boards 'frac' is the width kept "
+              "by the supported side (less kept = more severe).")
+
+
+def build_variant(category: str):
+    """Returns the build_variant callable the loop expects."""
+
+    def _build(sample_builder, rebuild_params, workdir, it):
+        s3d.empty_scene()
+        without = set(rebuild_params.get("without", []))
+        shifts = {k: tuple(v) for k, v in
+                  (rebuild_params.get("shifts") or {}).items()}
+        fractures = {k: float(v) for k, v in
+                     (rebuild_params.get("fractures") or {}).items()}
+        obj = zoo.BUILDERS[category](without=without, shifts=shifts,
+                                     fractures=fractures)
+        os.makedirs(workdir, exist_ok=True)
+        glb = os.path.join(workdir, f"iter_{it}.glb")
+        s3d.export(obj, glb)
+        return glb
+
+    return _build
+
+
+def run_physics_factory(sample_dir: str):
+    def _run(glb, tag):
+        # unique mesh dir per iteration (OBJ-leak rule)
+        return phys.settle(glb, os.path.join(sample_dir,
+                                             "meshes", tag))
+
+    return _run
+
+
+def run_one(category: str, part: str, severity: str, mode: str,
+            llm, out_root: str, render: bool, n_views: int,
+            blender_bin: str, sample_id: str = "") -> dict:
+    """One closed-loop run. Returns a summary dict."""
+    parts = zoo.part_names(category)
+    if part not in parts:
+        raise ValueError(f"part '{part}' not in {category} parts {parts}")
+
+    sid = sample_id or f"{category}_{part}_{severity}"
+    sample_dir = os.path.join(out_root, sid)
+    os.makedirs(sample_dir, exist_ok=True)
+    t0 = time.time()
+
+    spec = AnomalySpec(
+        part=part, mode=mode, severity=severity,
+        parts=parts,
+        notes=FRAC_GUIDE,
+    )
+
+    manifest, logs = generate_anomaly(
+        sample_builder=lambda: None,
+        build_variant=build_variant(category),
+        run_physics=run_physics_factory(sample_dir),
+        spec=spec,
+        llm=llm,
+        workdir=sample_dir,
+        sample_id=sid,
+    )
+
+    # dump the iteration log (the closed-loop evidence trail)
+    with open(os.path.join(sample_dir, "iteration_log.json"), "w",
+              encoding="utf-8") as f:
+        json.dump([{"iteration": l.iteration, "call": l.call,
+                    "outcome": l.outcome, "accepted": l.accepted,
+                    "error": l.error} for l in logs],
+                  f, ensure_ascii=False, indent=2)
+
+    row = {"sample_id": sid, "category": category, "part": part,
+           "severity": severity, "mode": mode,
+           "iterations": len(logs),
+           "kept": manifest is not None,
+           "llm_calls": [l.call.get("operator") for l in logs],
+           "seconds": round(time.time() - t0, 1)}
+
+    if manifest is None:
+        row["reason"] = "discarded (no iteration passed gates)"
+        print(f"  [{sid}] DISCARDED after {len(logs)} iterations")
+    else:
+        # final GLB = the accepted iteration's file
+        final_it = max((l.iteration for l in logs if l.accepted), default=0)
+        glb = os.path.join(sample_dir, f"iter_{final_it}.glb")
+        final_glb = os.path.join(sample_dir, "anomaly.glb")
+        if os.path.exists(glb) and not os.path.exists(final_glb):
+            import shutil
+            shutil.copy(glb, final_glb)
+        manifest.artifacts = {"glb": final_glb}
+
+        # full physics report of the accepted iteration
+        rep = logs[final_it].outcome.get("report", {})
+        # physics.json (full report) -- rerun-free: settle already wrote
+        # nothing; reconstruct from the report the loop kept
+        with open(os.path.join(sample_dir, "physics.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(logs[final_it].outcome, f, ensure_ascii=False,
+                      indent=2)
+
+        manifest.save(os.path.join(sample_dir, "manifest.json"))
+        row["tipped"] = rep.get("tipped")
+        row["tilt_deg"] = rep.get("tilt_deg")
+        row["piece_fell_mm"] = rep.get("piece_fell_mm")
+        print(f"  [{sid}] KEPT after {final_it + 1} iterations "
+              f"({'->'.join(row['llm_calls'])}) "
+              f"tipped={rep.get('tipped')} fell={rep.get('piece_fell_mm')}")
+
+    # optional render of the final sample (kept or not -- visual evidence)
+    if render and os.path.exists(os.path.join(sample_dir, "anomaly.glb")):
+        try:
+            from samples.render_views import render_views
+            render_views(os.path.join(sample_dir, "anomaly.glb"),
+                         os.path.join(sample_dir, "renders"),
+                         n_views, blender_bin)
+            row["rendered"] = True
+        except Exception as e:  # noqa: BLE001
+            row["rendered"] = False
+            row["render_error"] = str(e)[:200]
+    return row
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--llm", choices=("mock", "real"), default="mock")
+    ap.add_argument("--categories", nargs="*", default=["chair", "stool"])
+    ap.add_argument("--parts", nargs="*", default=[],
+                    help="restrict parts (default: one demo part per category)")
+    ap.add_argument("--severe", action="store_true",
+                    help="use severity=severe (default moderate)")
+    ap.add_argument("--mode", default="structural",
+                    help="spec.mode hint (structural default)")
+    ap.add_argument("--render", action="store_true")
+    ap.add_argument("--views", type=int, default=4)
+    ap.add_argument("--blender", default="blender")
+    ap.add_argument("--out", default="output/m3_loop")
+    ap.add_argument("--base-url", default=os.environ.get(
+        "ANOMALY_LLM_BASE_URL", "http://172.31.226.66:8001/v1"))
+    ap.add_argument("--model", default=os.environ.get(
+        "ANOMALY_LLM_MODEL", "glm-4.6v-106b-awq"))
+    args = ap.parse_args()
+
+    severity = "severe" if args.severe else "moderate"
+
+    if args.llm == "real":
+        llm = OpenAICompatLLM(base_url=args.base_url, model=args.model)
+        print(f"[demo06] REAL LLM: {args.model} @ {args.base_url}")
+    else:
+        llm = MockLLM()
+        print("[demo06] MockLLM (offline, deterministic)")
+
+    # default demo jobs: one interesting part per category
+    demo_part = {"chair": "left_back_leg", "table": "tabletop",
+                 "stool": "seat", "shelf": "shelf_middle",
+                 "wardrobe": "door_left"}
+
+    jobs = []
+    for cat in args.categories:
+        if cat not in zoo.CATALOG:
+            sys.exit(f"unknown category '{cat}'; choices: {zoo.CATALOG}")
+        parts = args.parts or [demo_part[cat]]
+        for p in parts:
+            jobs.append((cat, p))
+
+    print(f"[demo06] {len(jobs)} closed-loop runs "
+          f"(severity={severity}, render={'on' if args.render else 'off'})\n")
+
+    rows = []
+    for cat, part in jobs:
+        try:
+            rows.append(run_one(cat, part, severity, args.mode, llm,
+                                args.out, args.render, args.views,
+                                args.blender))
+        except Exception as e:  # noqa: BLE001
+            rows.append({"sample_id": f"{cat}_{part}_{severity}",
+                         "category": cat, "part": part, "kept": False,
+                         "error": f"{type(e).__name__}: {e}"})
+            print(f"  [{cat}/{part}] FAILED: {type(e).__name__}: {e}")
+
+    # summary
+    import csv
+    fields = ["sample_id", "category", "part", "severity", "mode",
+              "iterations", "kept", "llm_calls", "tipped", "tilt_deg",
+              "piece_fell_mm", "rendered", "seconds", "reason",
+              "render_error", "error"]
+    with open(os.path.join(args.out, "loop_summary.csv"), "w", newline="",
+              encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+    kept = sum(1 for r in rows if r.get("kept"))
+    print(f"\n[demo06] kept {kept}/{len(rows)} samples -> {args.out}/")
+    for r in rows:
+        mark = "OK " if r.get("kept") else "!! "
+        print(f"  {mark}{r['sample_id']}: {r.get('llm_calls')} "
+              f"({r.get('seconds', '?')}s)"
+              + (f" -- {r.get('reason') or r.get('error', '')}"
+                 if not r.get("kept") else ""))
+
+
+if __name__ == "__main__":
+    main()

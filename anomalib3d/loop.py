@@ -38,20 +38,26 @@ RULES:
    {"operator": "<name>", "part": "<part_name>",
     "params": { "<param>": <value>, ... },
     "reasoning": "<one sentence>"}
-3. Operators and parameters:
-   remove(part, keep_socket)                     structural.remove
-   misalign(part, offset_mm=[x,y,z])             structural.misalign
-   fracture(part, at, style, severity)           structural.fracture
-   dent(part, at=[x,y], r, depth)                GB/T 4.1.10
-   scratch(part, path=[[x,y],...], width, depth)  GB/T 4.1.2
-   bump(part, at=[x,y], r, height)               GB/T 4.2.1
-   corrode(part, strength, seed)                 GB/T 4.4.3
-4. When a physics report is given, ADJUST parameters (or pick a different
-   operator) to bring measured values into the target range. The report
-   includes the previous call and its measured outcome.
-5. Damage should follow the requested severity: mild/moderate/severe map
-   to GB/T SIM parameters (depth/height/extent) and, for structural
-   damage, to physical consequences (tilt/collapse).
+3. Operators and parameters (part must be from the parts list you are given):
+   remove(part)                                  structural.remove
+   misalign(part, offset=[x,y,z] in mm)          structural.misalign
+   fracture(part, style="brittle")               structural.fracture
+4. "operator": "accept" is ONLY valid when the previous physics report
+   already satisfies the target severity. Never accept a report that
+   fails the target.
+5. When a physics report is given, ADJUST your previous choice (pick a
+   different part/operator, or the same with different params) to bring
+   the measured values into the target range. Reports contain: tipped,
+   tilt_deg, com_drift_xy_mm, converged, piece_fell_mm (how far the freed
+   fragment fell), stump_stayed.
+   If the report contains "_last_error", your previous call FAILED to
+   execute (bad part name / bad params / build error): change the
+   operator, part or params -- do not repeat the same call.
+6. Severity guidance (structural):
+   severe  : damage on a support part SHOULD show physical consequence
+             (tipped, or the freed fragment fell / the corner dropped)
+   moderate: some consequence, toppling either way
+   mild    : the object must stay standing (not tipped)
 """
 
 
@@ -62,10 +68,13 @@ class AnomalySpec:
     mode: str = "auto"                  # L1/L2 category, or "auto"
     severity: str = "moderate"          # mild|moderate|severe
     notes: str = ""                     # free-form intent
+    parts: tuple = ()                   # available part names (prompt hint)
 
     def prompt_block(self) -> str:
+        parts = ", ".join(self.parts) if self.parts else "(not listed)"
         return (f"TARGET: part={self.part or 'auto'}, mode={self.mode or 'auto'}, "
-                f"severity={self.severity}. {self.notes}".strip())
+                f"severity={self.severity}. Available parts: {parts}. "
+                f"{self.notes}".strip())
 
 
 @dataclass
@@ -80,46 +89,67 @@ class IterationLog:
 class MockLLM:
     """Deterministic fake LLM: runs the loop without any API.
 
-    Strategy: pick remove() on a leg at iteration 0; if the physics
-    report says the object stands (tipped=False) and severity target is
-    'severe', escalate to fracture on the same part; otherwise accept.
+    Strategy: respect spec.part; iteration 0 tries remove(); if the
+    physics report shows no consequence and the target is severe,
+    escalate to fracture with a higher frac; otherwise accept (only
+    after the gates actually passed -- the loop enforces that anyway).
     """
 
     def __init__(self, strategy: str = "remove_then_fracture"):
         self.strategy = strategy
-        self._calls = 0
+        self._iter = 0          # per-run; reset when report is None
 
     def decide(self, spec: AnomalySpec,
                report: Optional[dict]) -> dict:
-        self._calls += 1
-        if self._calls == 1 or report is None:
-            return {"operator": "remove", "part": "left_back_leg",
+        if report is None:      # a new generate_anomaly run started
+            self._iter = 0
+        self._iter += 1
+        part = spec.part if spec.part and spec.part != "auto" else "left_back_leg"
+        if self._iter == 1:
+            return {"operator": "remove", "part": part,
                     "params": {"keep_socket": True},
-                    "reasoning": "v0 smoke: remove a rear leg first"}
-        tipped = report.get("tipped", False)
-        if not tipped and spec.severity == "severe" and self._calls == 2:
-            return {"operator": "fracture", "part": "left_back_leg",
-                    "params": {"at": "weak_section", "style": "brittle"},
-                    "reasoning": "removal did not topple; escalate to fracture"}
+                    "reasoning": "v0 smoke: remove the target part first"}
+        tipped = bool(report.get("tipped"))
+        fell = max(report.get("piece_fell_mm") or [0.0], default=0.0)
+        if not tipped and fell < 20.0 and spec.severity == "severe" \
+                and self._iter == 2:
+            return {"operator": "fracture", "part": part,
+                    "params": {"frac": 0.75, "style": "brittle"},
+                    "reasoning": "removal showed no consequence; "
+                                 "escalate to a high fracture"}
         return {"operator": "accept", "part": "-", "params": {},
                 "reasoning": "physics in target range"}
 
 
 class OpenAICompatLLM:
-    """/DashScope-style client. Requires ANOMALY_LLM_BASE_URL."""
+    """/-compatible client (OpenAI schema).
+
+    Env: ANOMALY_LLM_BASE_URL (e.g. http://172.31.226.66:8001/v1),
+         ANOMALY_LLM_MODEL, ANOMALY_LLM_API_KEY (optional).
+    A trailing /v1 in the base URL is normalized (never doubled).
+    """
 
     def __init__(self, base_url: Optional[str] = None,
                  model: Optional[str] = None, api_key: Optional[str] = None):
-        self.base_url = (base_url or os.environ.get("ANOMALY_LLM_BASE_URL", "")
-                         ).rstrip("/")
-        self.model = model or os.environ.get("ANOMALY_LLM_MODEL",
-                                             "Qwen3-Coder-30B-A3B-Instruct")
+        raw = (base_url or os.environ.get("ANOMALY_LLM_BASE_URL", "")
+               ).rstrip("/")
+        self.model = model or os.environ.get("ANOMALY_LLM_MODEL", "")
         self.api_key = api_key or os.environ.get("ANOMALY_LLM_API_KEY", "-")
-        if not self.base_url:
-            raise RuntimeError("set ANOMALY_LLM_BASE_URL ( serve or API)")
+        if not raw:
+            raise RuntimeError("set ANOMALY_LLM_BASE_URL "
+                               "(e.g. http://172.31.226.66:8001/v1)")
+        # normalize: keep the full URL, drop a duplicate /v1
+        if raw.endswith("/v1"):
+            self.base_url = raw[:-3]
+        else:
+            self.base_url = raw
+        if not self.model:
+            raise RuntimeError("set ANOMALY_LLM_MODEL "
+                               "(e.g. glm-4.6v-106b-awq)")
 
     def decide(self, spec: AnomalySpec, report: Optional[dict]) -> dict:
         import urllib.request
+        import urllib.error
         msgs = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user",
                  "content": json.dumps({
@@ -129,16 +159,30 @@ class OpenAICompatLLM:
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=json.dumps({"model": self.model, "messages": msgs,
-                             "temperature": 0.2, "max_tokens": 300}).encode(),
+                             "temperature": 0.2, "max_tokens": 400}).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self.api_key}"})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            out = json.load(r)
-        text = out["choices"][0]["message"]["content"]
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.load(r)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:500]
+            raise RuntimeError(f"LLM HTTP {e.code}: {body}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(
+                f"cannot reach LLM at {self.base_url}: {e.reason} "
+                f"-- is  serve running with --host 0.0.0.0?") from e
+        text = out["choices"][0]["message"]["content"] or ""
         m = re.search(r"\{.*\}", text, re.S)
         if not m:
             raise ValueError(f"LLM reply is not JSON: {text[:200]}")
-        return json.loads(m.group(0))
+        call = json.loads(m.group(0))
+        # normalize common aliases so operator wiring never misses
+        p = call.get("params") or {}
+        if "offset_mm" in p and "offset" not in p:
+            p["offset"] = p.pop("offset_mm")
+        call["params"] = p
+        return call
 
 
 # ---------------------------------------------------------------- gates
@@ -163,9 +207,19 @@ def evaluate_gates(report: dict, spec: AnomalySpec) -> dict:
 
     gates["G1_converged"] = converged
 
-    if mode.startswith("structural"):
+    # physical consequence for severe structural damage: any of
+    # toppled / large drift / a freed fragment actually fell
+    piece_fell = [v for v in (report.get("piece_fell_mm") or [])
+                  if isinstance(v, (int, float))]
+    fragment_consequence = any(v > 20.0 for v in piece_fell)
+    stump_freed = any(
+        p.get("kind") in ("stump", "piece") and p.get("piece")
+        for p in report.get("parts", []))
+
+    if mode.startswith("structural") or mode == "auto":
         if sev == "severe":
-            gates["G2_severity"] = tipped or drift > 120.0
+            gates["G2_severity"] = (tipped or drift > 120.0
+                                    or fragment_consequence)
         elif sev == "mild":
             gates["G2_severity"] = not (tipped and drift > 200.0)
         else:  # moderate: toppling allowed either way
@@ -204,17 +258,38 @@ def generate_anomaly(
 
     report = None
     for it in range(MAX_ITERATIONS):
-        call = llm.decide(spec, report)
+        # the report the LLM sees: physics outcome + last error feedback
+        llm_report = dict(report) if report else None
+        try:
+            call = llm.decide(spec, llm_report)
+        except Exception as e:  # noqa: BLE001
+            logs.append(IterationLog(iteration=it, call={},
+                                     error=f"LLM call failed: {e}"))
+            break                                # no point retrying blindly
         log = IterationLog(iteration=it, call=call)
 
         if call.get("operator") == "accept":
-            log.accepted = True
+            # ACCEPT HOLE FIX: LLM may only accept when the CURRENT report
+            # (from a previous iteration) actually passes the gates.
+            if report is not None and evaluate_gates(report, spec)["_all_pass"]:
+                log.accepted = True
+                logs.append(log)
+                break
+            log.error = ("premature accept: current physics report does "
+                         "not satisfy the target; adjust instead")
             logs.append(log)
-            break
+            continue
 
         op = call.get("operator")
         part = call.get("part")
         params = call.get("params", {})
+        if spec.parts and part not in spec.parts:
+            log.error = (f"part '{part}' not in the available parts "
+                         f"{list(spec.parts)}")
+            logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
+            continue
 
         try:
             from . import operators as ops
@@ -222,6 +297,8 @@ def generate_anomaly(
         except AttributeError:
             log.error = f"unknown operator '{op}'"
             logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
             continue
 
         # structural ops: (part:str, **params) -> (rebuild_params, record)
@@ -235,10 +312,14 @@ def generate_anomaly(
                 log.error = (f"surface op '{op}' needs the object resolver; "
                              f"structural route only in v0.2 demo")
                 logs.append(log)
+                report = (dict(report) if report else {})
+                report["_last_error"] = log.error
                 continue
         except TypeError as e:
             log.error = f"operator signature mismatch: {e}"
             logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
             continue
 
         # execute the edit via the injected rebuild/apply layer
@@ -249,13 +330,14 @@ def generate_anomaly(
         except Exception as e:  # noqa: BLE001
             log.error = f"execution failed: {type(e).__name__}: {e}"
             logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
             continue
 
         gates = evaluate_gates(report, spec)
-        log.outcome = {"report": {k: report.get(k) for k in
-                                  ("tipped", "converged", "tilt_deg",
-                                   "com_drift_xy_mm", "max_part_displacement_mm")},
-                       "gates": gates}
+        # keep the FULL report (parts list, piece_fell_mm, stump_stayed):
+        # the manifest fragments and demo06's physics.json read from it
+        log.outcome = {"report": report, "gates": gates}
         log.accepted = bool(gates["_all_pass"])
         logs.append(log)
         if log.accepted:
@@ -267,23 +349,44 @@ def generate_anomaly(
         return None, logs
 
     call = final.call
-    from . import operators as ops
+    op = call.get("operator", "")
+    part = call.get("part", "")
+    params = call.get("params", {})
+    # fragment names MEASURED from the accepted physics report (not guessed)
+    full_report = final.outcome.get("report", {})
+    measured_report = {k: full_report.get(k) for k in
+                       ("tipped", "converged", "tilt_deg", "com_drift_xy_mm",
+                        "piece_fell_mm", "stump_stayed",
+                        "max_part_displacement_mm", "total_mass_kg")}
+    frag_rows = [r for r in full_report.get("parts", [])
+                 if part and (r.get("name") == part
+                              or str(r.get("name", "")).startswith(part + "_"))]
+    if frag_rows:
+        fragments = [r["name"] for r in frag_rows]
+    elif op == "fracture" and part:      # fallback: expected naming
+        fragments = [part, f"{part}_stump"]
+    else:
+        fragments = [part] if part else []
     rec = AnomalyRecord(
         sample_id=sample_id,
-        part_name=call.get("part", ""),
-        category=f"structural.{call.get('operator')}",  # refined in v0.3
-        operator=call.get("operator", ""),
+        part_name=part,
+        category=f"structural.{op}" if op != "accept" else "structural",
+        operator=op,
         severity={"mild": 0.3, "moderate": 0.5, "severe": 0.8}.get(
             spec.severity, 0.5),
-        physical_intent="settle" if call.get("operator") in
-        ("remove", "fracture") else "preserve",
-        operator_args=call.get("params", {}),
-        measured=final.outcome.get("report", {}),
+        extent="whole_part" if op in ("remove", "fracture") else "partial",
+        physical_intent="settle" if op in ("remove", "fracture")
+                        else "preserve",
+        operator_args={**params,
+                       "fragments": fragments,
+                       "category_hint": spec.mode,
+                       "iterations_used": final.iteration + 1},
+        measured=measured_report or {},
     )
     rec.status = "passed"
     manifest = SampleManifest(
         sample_id=sample_id, records=[rec],   # exactly ONE: enforced on save
-        physics_report=final.outcome.get("report", {}),
+        physics_report=measured_report or {},
         artifacts={"workdir": workdir},
     )
     return manifest, logs
