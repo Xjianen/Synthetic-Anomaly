@@ -26,7 +26,7 @@ from typing import Optional
 
 from .records import AnomalyRecord, SampleManifest
 
-MAX_ITERATIONS = 3
+MAX_ITERATIONS = 5
 
 SYSTEM_PROMPT = """You are a 3D anomaly synthesis engineer. You control a
 library of physics-informed anomaly operators applied to named parts of a
@@ -34,14 +34,18 @@ procedural 3D model (sand3d program).
 
 RULES:
 1. SINGLE ANOMALY: exactly one operator call, one part, per sample.
-2. Reply ONLY with a JSON object, no prose:
+2. Reply with ONE JSON object and NOTHING ELSE -- no thinking out loud,
+   no markdown, no code fences, no text before or after the JSON:
    {"operator": "<name>", "part": "<part_name>",
     "params": { "<param>": <value>, ... },
     "reasoning": "<one sentence>"}
-3. Operators and parameters (part must be from the parts list you are given):
-   remove(part)                                  structural.remove
-   misalign(part, offset=[x,y,z] in mm)          structural.misalign
-   fracture(part, style="brittle")               structural.fracture
+   The first character of your reply MUST be "{".
+3. operator MUST be one of these EXACT strings (the right column is the
+   label taxonomy for reference -- NEVER use it as the operator value):
+   "remove"    (taxonomy: structural.remove)
+   "misalign"  (taxonomy: structural.misalign)
+   "fracture"  (taxonomy: structural.fracture)
+   "accept"    (stop condition, see rule 4)
 4. "operator": "accept" is ONLY valid when the previous physics report
    already satisfies the target severity. Never accept a report that
    fails the target.
@@ -51,9 +55,13 @@ RULES:
    tilt_deg, com_drift_xy_mm, converged, piece_fell_mm (how far the freed
    fragment fell), stump_stayed.
    If the report contains "_last_error", your previous call FAILED to
-   execute (bad part name / bad params / build error): change the
-   operator, part or params -- do not repeat the same call.
-6. Severity guidance (structural):
+   execute (bad operator name / bad part name / bad params / build
+   error): fix exactly what the error says -- do not repeat the same call.
+6. Parameters:
+   remove(part) -- no params
+   misalign(part, offset=[x,y,z] in mm)
+   fracture(part, frac=<0.2..0.8>, style="brittle")
+7. Severity guidance (structural):
    severe  : damage on a support part SHOULD show physical consequence
              (tipped, or the freed fragment fell / the corner dropped)
    moderate: some consequence, toppling either way
@@ -147,6 +155,51 @@ class OpenAICompatLLM:
             raise RuntimeError("set ANOMALY_LLM_MODEL "
                                "(e.g. glm-4.6v-106b-awq)")
 
+    # label taxonomy -> operator name (the LLM sometimes replies with
+    # the right-hand column of the operator table)
+    _OP_ALIASES = {"structural.remove": "remove",
+                   "structural.misalign": "misalign",
+                   "structural.fracture": "fracture",
+                   "articulation.overtravel": "overtravel"}
+
+    @staticmethod
+    def _extract_json(text: str) -> dict:
+        """Pull the LAST balanced {...} block out of a reply that may
+        contain thinking text, markdown fences, or trailing prose.
+
+        GLM-4.6V (like many other reasoning models) sometimes leaks its
+        chain-of-thought into content: "The user wants me to... {json}".
+        A greedy r'\\{.*\\}' fails when prose contains stray braces or
+        when thinking itself has brace pairs; a brace-depth scan for the
+        LAST complete object is robust to all observed cases.
+        """
+        # strip code fences first (```json ... ```)
+        text = re.sub(r"```(?:json)?", "", text)
+        best = None
+        depth = 0
+        start = -1
+        for i, ch in enumerate(text):
+            if ch == "{":
+                if depth == 0:
+                    start = i
+                depth += 1
+            elif ch == "}":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and start >= 0:
+                        cand = text[start:i + 1]
+                        # must look like a decision object
+                        try:
+                            obj = json.loads(cand)
+                            if isinstance(obj, dict) and "operator" in obj:
+                                best = obj
+                        except json.JSONDecodeError:
+                            pass
+                        start = -1
+        if best is None:
+            raise ValueError(f"no JSON decision object in reply: {text[:300]}")
+        return best
+
     def decide(self, spec: AnomalySpec, report: Optional[dict]) -> dict:
         import urllib.request
         import urllib.error
@@ -156,10 +209,16 @@ class OpenAICompatLLM:
                      "spec": spec.prompt_block(),
                      "previous_report": report,
                  }, ensure_ascii=False)}]
+        # chat_template_kwargs: ask /GLM to keep thinking internal
+        # (harmless if the backend ignores unknown extra fields).
+        # max_tokens 1500: if thinking still leaks into content, 400
+        # would truncate the JSON mid-object (observed in first run)
+        payload = {"model": self.model, "messages": msgs,
+                   "temperature": 0.2, "max_tokens": 1500,
+                   "chat_template_kwargs": {"thinking": {"type": "disabled"}}}
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
-            data=json.dumps({"model": self.model, "messages": msgs,
-                             "temperature": 0.2, "max_tokens": 400}).encode(),
+            data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self.api_key}"})
         try:
@@ -167,21 +226,47 @@ class OpenAICompatLLM:
                 out = json.load(r)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")[:500]
-            raise RuntimeError(f"LLM HTTP {e.code}: {body}") from e
+            # some backends reject unknown fields -- retry once without
+            if e.code == 400 and "chat_template_kwargs" in body:
+                payload.pop("chat_template_kwargs", None)
+                req = urllib.request.Request(
+                    f"{self.base_url}/v1/chat/completions",
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {self.api_key}"})
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    out = json.load(r)
+            else:
+                raise RuntimeError(f"LLM HTTP {e.code}: {body}") from e
         except urllib.error.URLError as e:
             raise RuntimeError(
                 f"cannot reach LLM at {self.base_url}: {e.reason} "
-                f"-- is  serve running with --host 0.0.0.0?") from e
-        text = out["choices"][0]["message"]["content"] or ""
-        m = re.search(r"\{.*\}", text, re.S)
-        if not m:
-            raise ValueError(f"LLM reply is not JSON: {text[:200]}")
-        call = json.loads(m.group(0))
-        # normalize common aliases so operator wiring never misses
+                f"-- is  serving with --host 0.0.0.0?") from e
+        msg = (out.get("choices") or [{}])[0].get("message", {})
+        #  reasoning models: thinking goes to "reasoning_content";
+        # if the backend put it there, content is already clean JSON
+        text = msg.get("content") or ""
+        if not text.strip():
+            rc = msg.get("reasoning_content") or ""
+            raise ValueError(f"LLM replied empty content "
+                             f"(reasoning_content len={len(rc)}); "
+                             f"reply with the JSON decision object only")
+        call = self._extract_json(text)
+        # normalize operator aliases + common param aliases
+        op = call.get("operator")
+        call["operator"] = self._OP_ALIASES.get(op, op)
         p = call.get("params") or {}
         if "offset_mm" in p and "offset" not in p:
             p["offset"] = p.pop("offset_mm")
+        # "action"/"operation" field naming variants
+        if not call.get("operator"):
+            for k in ("action", "operation", "op"):
+                if call.get(k):
+                    call["operator"] = self._OP_ALIASES.get(
+                        call[k], call[k])
+                    break
         call["params"] = p
+        call.setdefault("part", "-")
         return call
 
 
@@ -257,15 +342,28 @@ def generate_anomaly(
     logs: list[IterationLog] = []
 
     report = None
+    parse_retries_left = 1     # one bounded retry for malformed replies
     for it in range(MAX_ITERATIONS):
         # the report the LLM sees: physics outcome + last error feedback
         llm_report = dict(report) if report else None
         try:
             call = llm.decide(spec, llm_report)
+            parse_retries_left = 1            # a good call resets the budget
         except Exception as e:  # noqa: BLE001
             logs.append(IterationLog(iteration=it, call={},
                                      error=f"LLM call failed: {e}"))
-            break                                # no point retrying blindly
+            if parse_retries_left > 0:
+                # malformed reply (thinking leak / bad JSON): tell the
+                # model what went wrong and let it try again -- real
+                # LLMs need this; MockLLM never raises
+                parse_retries_left -= 1
+                report = (dict(report) if report else {})
+                report["_last_error"] = (
+                    f"your previous reply was not valid JSON "
+                    f"(error: {str(e)[:120]}); reply with ONLY the JSON "
+                    f"decision object, first character '{{'")
+                continue
+            break                            # budget spent, give up
         log = IterationLog(iteration=it, call=call)
 
         if call.get("operator") == "accept":
@@ -278,12 +376,19 @@ def generate_anomaly(
             log.error = ("premature accept: current physics report does "
                          "not satisfy the target; adjust instead")
             logs.append(log)
+            report = (dict(report) if report else {})
+            report["_last_error"] = log.error
             continue
 
         op = call.get("operator")
         part = call.get("part")
         params = call.get("params", {})
-        if spec.parts and part not in spec.parts:
+        # belt-and-suspenders alias fix at the loop level too
+        if isinstance(op, str) and op.startswith(("structural.", "articulation.")):
+            op = op.split(".", 1)[1]
+        if op == "accept":
+            log.call["operator"] = op          # normalized above
+        if spec.parts and part not in spec.parts and op != "overtravel":
             log.error = (f"part '{part}' not in the available parts "
                          f"{list(spec.parts)}")
             logs.append(log)
@@ -295,7 +400,8 @@ def generate_anomaly(
             from . import operators as ops
             fn = getattr(ops, op)
         except AttributeError:
-            log.error = f"unknown operator '{op}'"
+            log.error = (f"unknown operator '{op}' (use exactly one of: "
+                         f"remove, misalign, fracture, accept)")
             logs.append(log)
             report = (dict(report) if report else {})
             report["_last_error"] = log.error
