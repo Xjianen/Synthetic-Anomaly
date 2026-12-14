@@ -26,7 +26,10 @@ from typing import Optional
 
 from .records import AnomalyRecord, SampleManifest
 
-MAX_ITERATIONS = 6
+# Per the user's acceptance rule: iterate at most 3 times; anything
+# still physically implausible after that is DISCARDED (return None),
+# only gate-passing samples are kept.
+MAX_ITERATIONS = 3
 
 SYSTEM_PROMPT = """You are a 3D anomaly synthesis engineer. You control a
 library of physics-informed anomaly operators applied to named parts of a
@@ -143,6 +146,12 @@ class MockLLM:
                                  "escalate to a high fracture"}
         return {"operator": "accept", "part": "-", "params": {},
                 "reasoning": "physics in target range"}
+
+    def review_image(self, image_path: str, spec_block: dict) -> dict:
+        # deterministic stub: everything plausible & visible (offline
+        # tests exercise the wiring, not the judgement)
+        return {"physically_plausible": True, "anomaly_visible": True,
+                "reason": "mock vision: auto-pass"}
 
 
 class OpenAICompatLLM:
@@ -285,17 +294,81 @@ class OpenAICompatLLM:
         call.setdefault("part", "-")
         return call
 
+    # ------------------------------------------------ visual review
+    VISION_PROMPT = """You are auditing a rendered image of a procedurally
+generated 3D furniture anomaly sample. The image shows the object AFTER a
+physics simulation settled it. Answer with ONE JSON object and nothing else:
+{"physically_plausible": <true|false>,
+ "anomaly_visible": <true|false>,
+ "reason": "<one short sentence>"}
+
+physically_plausible = false if you see any of:
+  - a part floating / hanging in mid-air (not resting on or attached to
+    anything below it),
+  - parts interpenetrating in an impossible way,
+  - the object standing in a way that could not balance under gravity.
+anomaly_visible = false if the damage is not visible at all in this view.
+Be strict: an obviously floating slab is a hard fail."""
+
+    def review_image(self, image_path: str, spec_block: dict) -> dict:
+        """Vision recheck of the settled render (GLM-4.6V is
+        multimodal). Returns {"physically_plausible", "anomaly_visible",
+        "reason"}; on ANY error returns plausible=True, visible=True
+        (soft gate -- network/model hiccups must not kill good samples)."""
+        import base64
+        import urllib.request
+        import urllib.error
+        try:
+            with open(image_path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            ext = os.path.splitext(image_path)[1].lower().lstrip(".") or "png"
+            data_url = f"data:image/{ext};base64,{b64}"
+            msgs = [{"role": "user", "content": [
+                {"type": "image_url",
+                 "image_url": {"url": data_url}},
+                {"type": "text",
+                 "text": json.dumps({"context": spec_block},
+                                    ensure_ascii=False) + "\n\n"
+                        + self.VISION_PROMPT}]}]
+            payload = {"model": self.model, "messages": msgs,
+                       "temperature": 0.2, "max_tokens": 800,
+                       "chat_template_kwargs":
+                           {"thinking": {"type": "disabled"}}}
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {self.api_key}"})
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.load(r)
+            text = (out.get("choices") or [{}])[0].get(
+                "message", {}).get("content") or ""
+            obj = self._extract_json(text)
+            return {"physically_plausible": bool(obj.get(
+                        "physically_plausible", True)),
+                    "anomaly_visible": bool(obj.get("anomaly_visible", True)),
+                    "reason": str(obj.get("reason", ""))}
+        except Exception as e:  # noqa: BLE001
+            return {"physically_plausible": True, "anomaly_visible": True,
+                    "reason": f"vision recheck unavailable: "
+                              f"{type(e).__name__}: {e}"}
+
 
 # ---------------------------------------------------------------- gates
 
 def evaluate_gates(report: dict, spec: AnomalySpec) -> dict:
     """Turn the physics report into pass/fail + adjust hints.
 
-    v0.2 gates (structural modes):
+    v0.3 gates (structural modes):
       G1 converged   : settle ended at rest (kinetic energy -> 0)
       G2 severity    : severe damage on a support part must show physical
                        consequence (tipped or large drift); mild must NOT
       G3 no_artifact : no unexpected penetration blow-up / fly-away
+      G4 no_floating : after settle, every FREE fragment must rest on
+                       the ground or on another body; and the damaged
+                       part's remaining (welded) segment must not hang
+                       isolated in mid-air (the hinged-door case: cut a
+                       door low and the welded upper slab floats).
     Surface modes: only G3 + convergence checked in v0.2 (geometry
     measurement gates land with the vision checker in v0.3).
     """
@@ -331,6 +404,44 @@ def evaluate_gates(report: dict, spec: AnomalySpec) -> dict:
     parts = report.get("parts", [])
     max_disp = max((p.get("displacement_mm", 0.0) for p in parts), default=0.0)
     gates["G3_no_artifact"] = max_disp < 3000.0 and converged
+
+    # ---- G4: nothing may hang in mid-air after settle ----
+    TOL = 10.0          # mm: "resting" means bottom within 10mm of support
+    floaters = []
+    for p in parts:
+        bz = p.get("final_bottom_z_mm")
+        if bz is None:
+            continue                      # older reports: skip the check
+        nm = p.get("name", "")
+        if p.get("piece"):
+            # free fragment: must rest on the ground OR on another body
+            # (a shard lying on a lower shelf is fine)
+            contact_z = p.get("settled_touch_z") or {}
+            supported = any(contact_z.get(t)
+                            for t in (p.get("settled_touches") or []))
+            if bz > TOL and not supported:
+                floaters.append(f"{nm}(free,bottom={bz:.0f}mm)")
+        else:
+            # welded segment of the DAMAGED part: hovering only if no
+            # SUPPORTING contact at the settled pose. A touch counts as
+            # support only if the touching part extends below this
+            # segment's bottom (load-bearing from underneath). Side-
+            # slabs welded edge-on (door against cabinet side panel)
+            # and upward-adjacent slabs do not support anything.
+            is_damaged = ((getattr(spec, "part", "") or "") == nm)
+            touches = p.get("settled_touches")
+            contact_z = p.get("settled_touch_z")  # {name: does it reach below}
+            if touches is not None:
+                supporting = [t for t in touches
+                              if (contact_z or {}).get(t, False)]
+                unsupported = (not supporting and bz > TOL)
+            else:
+                unsupported = False        # older report: skip this check
+            if is_damaged and unsupported and not tipped:
+                floaters.append(f"{nm}(welded,bottom={bz:.0f}mm,"
+                                f"no supporting contact)")
+    gates["G4_no_floating"] = not floaters
+    gates["_floaters"] = floaters
 
     gates["_all_pass"] = all(v for k, v in gates.items() if not k.startswith("_"))
     return gates

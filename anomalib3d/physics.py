@@ -265,12 +265,20 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
 
     part_rows = []
     for p in fixed:
-        final = pos + R @ (np.asarray(p["mesh"].centroid) - com)
+        final_c = pos + R @ (np.asarray(p["mesh"].centroid) - com)
+        # final bottom z of this part (world): rotate the part's local
+        # bottom offset and take min over vertices is expensive; the
+        # bbox corner approach: part bottom_z ~ final_c.z - half_extent_z
+        # exact enough for the floating check (tolerance is 10mm)
+        ext = p["mesh"].extents / 2.0
         part_rows.append({
             "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
             "mass_kg": round(p["mass"], 3),
             "displacement_mm": round(float(np.linalg.norm(
-                final - np.asarray(p["mesh"].centroid)) * 1000), 1),
+                final_c - np.asarray(p["mesh"].centroid)) * 1000), 1),
+            "final_centroid_z_mm": round(float(final_c[2]) * 1000, 1),
+            "final_bottom_z_mm": round(
+                float(final_c[2] - ext[2]) * 1000, 1),
             "piece": False})
 
     piece_fell = []
@@ -278,11 +286,18 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         pid = model.body(f"free_{p['name']}").id
         ppos = data.xpos[pid].copy()
         fell = float(np.linalg.norm(ppos - np.asarray(p["mesh"].centroid)) * 1000)
+        ext = p["mesh"].extents / 2.0
+        # piece orientation may change; conservative bottom bound uses
+        # the max half-extent so a tilted piece never reads as floating
         piece_fell.append(fell)
         part_rows.append({
             "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
             "mass_kg": round(p["mass"], 3),
-            "displacement_mm": round(fell, 1), "piece": True,
+            "displacement_mm": round(fell, 1),
+            "final_centroid_z_mm": round(float(ppos[2]) * 1000, 1),
+            "final_bottom_z_mm": round(
+                float(ppos[2] - max(ext)) * 1000, 1),
+            "piece": True,
             "kind": "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"})
 
     max_disp = max((r["displacement_mm"] for r in part_rows), default=0.0)
@@ -300,6 +315,19 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         base, _ext = os.path.splitext(glb_path)
         settled_glb = base + "_settled.glb"
         _export_settled_glb(model, data, fixed, pieces, com, settled_glb)
+        # support analysis on the settled geometry: is each welded part
+        # of the damaged assembly still SUPPORTED -- meaning it has a
+        # positive-volume contact with another part that reaches BELOW
+        # its own bottom (load-bearing). Side-welded shelves rest on the
+        # back board; a cut door's upper slab only touches the cabinet
+        # side panel edge-on -> no support -> G4 fails.
+        support = _settled_support_map(settled_glb)
+        for row in part_rows:
+            st = support.get(row["name"])
+            if st is not None:
+                row["settled_touches"] = [t for t, _z in st]
+                row["settled_touch_z"] = {
+                    t: z for t, z in st if z is not None}
     except Exception as e:  # noqa: BLE001
         # baking is best-effort: the report (not the glb) drives gates
         settled_glb = None
@@ -322,6 +350,51 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         "parts": part_rows,
     }
     return report
+
+
+def _settled_support_map(settled_glb: str) -> dict:
+    """{part_name: [(other_name, supports)]} at the settled pose (used by
+    the G4 floating gate).
+
+    Contact (touches) means the AABBs overlap or sit within 10mm of
+    each other on every axis (resting bodies have exactly-touching
+    AABBs -- zero volume overlap).
+
+    A contact SUPPORTS the part only if it can carry load:
+      * resting: the other part's top face sits at the part's bottom
+        (+/-20mm) with at least 20mm x 20mm of shared footprint -- the
+        part lies on top of it (a shard resting on a lower shelf);
+      * slot-weld: the other part reaches >= 20mm below the part's
+        bottom and the contact strip runs >= 50mm horizontally with
+        real interpenetration (a shelf stub inserted into the back
+        board).
+    A full-height edge patch (the cut wardrobe door's upper slab
+    touching the cabinet side panel over ~27 x 18mm) is neither: it is
+    a side attachment, effectively hanging from the weld -> no
+    support."""
+    parts = load_glb_parts(settled_glb)
+    out = {}
+    for i, p in enumerate(parts):
+        touches = []
+        ba = p["mesh"].bounds
+        for j, q in enumerate(parts):
+            if i == j:
+                continue
+            bb = q["mesh"].bounds
+            ov = [min(ba[1][ax], bb[1][ax]) - max(ba[0][ax], bb[0][ax])
+                  for ax in range(3)]
+            if any(v < -0.010 for v in ov):
+                continue          # separated by >10mm on this axis
+            dx, dy, dz = (max(v, 0.0) for v in ov)
+            q_top, q_bot = bb[1][2], bb[0][2]
+            p_bot = ba[0][2]
+            resting = (q_top >= p_bot - 0.010 and q_top <= p_bot + 0.020
+                       and dx >= 0.020 and dy >= 0.020)
+            slot = (q_bot <= p_bot - 0.020
+                    and max(dx, dy) >= 0.050 and dz >= 0.002)
+            touches.append((q["name"], bool(resting or slot)))
+        out[p["name"]] = touches
+    return out
 
 
 def _export_settled_glb(model, data, fixed, pieces, com, out_path: str):

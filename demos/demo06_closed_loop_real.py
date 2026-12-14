@@ -82,7 +82,8 @@ def run_physics_factory(sample_dir: str):
 
 def run_one(category: str, part: str, severity: str, mode: str,
             llm, out_root: str, render: bool, n_views: int,
-            blender_bin: str, sample_id: str = "") -> dict:
+            blender_bin: str, sample_id: str = "",
+            vision: bool = False) -> dict:
     """One closed-loop run. Returns a summary dict."""
     parts = zoo.part_names(category)
     if part not in parts:
@@ -140,8 +141,15 @@ def run_one(category: str, part: str, severity: str, mode: str,
            "seconds": round(time.time() - t0, 1)}
 
     if manifest is None:
+        # user rule: anything not physically plausible after
+        # MAX_ITERATIONS gets DELETED -- only gate-passing models are
+        # kept. The summary CSV row below is the only trace left.
         row["reason"] = "discarded (no iteration passed gates)"
-        print(f"  [{sid}] DISCARDED after {len(logs)} iterations")
+        import shutil
+        shutil.rmtree(sample_dir, ignore_errors=True)
+        print(f"  [{sid}] DISCARDED after {len(logs)} iterations "
+              f"(artifacts deleted)")
+        return row
     else:
         # final GLB = the accepted iteration's file
         final_it = max((l.iteration for l in logs if l.accepted), default=0)
@@ -204,6 +212,33 @@ def run_one(category: str, part: str, severity: str, mode: str,
                          n_views, blender_bin)
         except Exception as e:  # noqa: BLE001
             row["render_normal_error"] = str(e)[:200]
+
+    # ---- vision recheck (soft gate): GLM-4.6V looks at the hero ----
+    # render of the SETTLED anomaly and votes on physical plausibility
+    # + anomaly visibility. A fail = discarded like any other gate
+    # fail (user rule: only physically plausible results are kept).
+    if vision and manifest is not None and row.get("rendered"):
+        hero = os.path.join(sample_dir, "renders", "view_00.png")
+        if os.path.exists(hero):
+            try:
+                verdict = llm.review_image(hero, {
+                    "category": category, "part": part,
+                    "operator": manifest.records[0].operator,
+                    "severity": severity})
+                row["vision"] = verdict
+                if not (verdict.get("physically_plausible", True)
+                        and verdict.get("anomaly_visible", True)):
+                    row["kept"] = False
+                    row["reason"] = (f"vision recheck failed: "
+                                     f"{verdict.get('reason', '')[:120]}")
+                    manifest = None
+                    import shutil
+                    shutil.rmtree(sample_dir, ignore_errors=True)
+                    print(f"  [{sid}] DISCARDED by vision recheck "
+                          f"({verdict.get('reason', '')[:100]})")
+            except Exception as e:  # noqa: BLE001
+                # soft gate: infrastructure errors do not kill samples
+                row["vision_error"] = str(e)[:200]
     return row
 
 
@@ -218,6 +253,9 @@ def main():
     ap.add_argument("--mode", default="structural",
                     help="spec.mode hint (structural default)")
     ap.add_argument("--render", action="store_true")
+    ap.add_argument("--vision", action="store_true",
+                    help="GLM-4.6V vision recheck of the hero render "
+                         "(needs --render and --llm real)")
     ap.add_argument("--views", type=int, default=4)
     ap.add_argument("--blender", default="blender")
     ap.add_argument("--out", default="output/m3_loop")
@@ -257,7 +295,7 @@ def main():
         try:
             rows.append(run_one(cat, part, severity, args.mode, llm,
                                 args.out, args.render, args.views,
-                                args.blender))
+                                args.blender, vision=args.vision))
         except Exception as e:  # noqa: BLE001
             rows.append({"sample_id": f"{cat}_{part}_{severity}",
                          "category": cat, "part": part, "kept": False,

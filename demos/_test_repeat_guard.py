@@ -32,7 +32,9 @@ class RepeatLlm:
 
     def decide(self, spec, report):
         self.seen_reports.append(report)
-        if len(self.seen_reports) <= 3:
+        # MAX_ITERATIONS is now 3: it0+it1 are the repeat calls, it2
+        # is the LAST chance and the stub plays dead with 'accept'
+        if len(self.seen_reports) <= 2:
             return {"operator": "fracture", "part": "left_back_leg",
                     "params": {"frac": 0.75, "style": "brittle"},
                     "reasoning": "severe cut"}
@@ -76,11 +78,11 @@ def check(name, cond):
     if not cond:
         fails += 1
 
-# 1. it0 executed; it1+it2 rejected as repeats
+# 1. it0 executed; it1 rejected as repeat; it2 = premature accept
 errs = [l.error for l in logs]
 check("it0 executed (no error)", errs[0] == "")
 check("it1 rejected as repeat", "repeat call" in errs[1])
-check("it2 rejected as repeat", "repeat call" in errs[2])
+check("exactly 3 iterations, no more", len(errs) == 3)
 
 # 2. repeat feedback went INTO the next llm.decide report
 # (it1's rejection is visible in the report shown at it2)
@@ -92,15 +94,17 @@ check("it2 saw _last_error about it1's repeat",
 hist = seen[1].get("_your_previous_calls")
 check("history fed back (1 entry at it1)",
       hist and len(hist) == 1 and hist[0]["call"]["operator"] == "fracture")
-check("history grows monotonically (it1:1 -> it2:2 -> it3:3)",
+check("history grows monotonically (it1:1 -> it2:2)",
       all(seen[i].get("_your_previous_calls")
           and len(seen[i]["_your_previous_calls"]) == i
-          for i in (1, 2, 3)))
+          for i in (1, 2)))
 
 # 4. premature accept rejected -> sample discarded (severe, no consequence)
 check("premature accept refused",
       any("premature accept" in l.error for l in logs))
 check("sample discarded honestly (no manifest)", manifest is None)
+check("max 3 iterations honoured (user rule: iterate 3 then discard)",
+      len(logs) <= 3)
 
 # 5. escalation path sanity with the normal MockLLM
 mock_logs_seen = []
