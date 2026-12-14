@@ -116,21 +116,47 @@ class EscalLlm(MockLLM):
         return super().decide(spec, report)
 
 
-# physics that tips when a leg is REMOVED -> mock accepts after remove
-def _tip_physics(glb, tag):
-    return {"tipped": True, "converged": True, "tilt_deg": 93.8,
-            "com_drift_xy_mm": 881.0, "piece_fell_mm": [],
-            "max_part_displacement_mm": 50.0, "stump_stayed": None,
-            "parts": [{"name": "left_back_leg", "displacement_mm": 50.0}]}
+# NEW acceptance standard (2026-12-14 evening): the object must NOT
+# topple (G5 rejects tipped samples). A valid kept run = part-level
+# consequence + the object still standing:
+def _standing_consequence_physics(glb, tag):
+    return {"tipped": False, "converged": True, "tilt_deg": 2.0,
+            "com_drift_xy_mm": 12.0, "piece_fell_mm": [437.0],
+            "max_part_displacement_mm": 437.0, "stump_stayed": True,
+            "parts": [
+                {"name": "left_back_leg", "displacement_mm": 437.0,
+                 "piece": True, "kind": "stump"}],
+            "orphan_parts": []}
 
 
-m2, l2 = generate_anomaly(None, _fake_build, _tip_physics, spec,
+m2, l2 = generate_anomaly(None, _fake_build,
+                          _standing_consequence_physics, spec,
                           llm=EscalLlm(), workdir="output/_test_repeat",
                           sample_id="escal_test")
-check("escalation run kept via remove", m2 is not None
-      and l2[-1].accepted and l2[0].call["operator"] == "remove")
+check("escalation run kept (part-level consequence, object standing)",
+      m2 is not None and l2[-1].accepted
+      and l2[0].call["operator"] == "remove")
 check("history entries carry the physics results",
       seen[2]["_your_previous_calls"][0]["result"]["tipped"] is False)
+
+# 6. a TIPPED physics outcome must now be REJECTED end-to-end (G5):
+# the old standard rewarded tipping as a severe consequence; the user
+# rejected that: a fallen chair is the wrong anomaly.
+
+
+def _tipped_physics(glb, tag):
+    return {"tipped": True, "converged": True, "tilt_deg": 93.8,
+            "com_drift_xy_mm": 881.0, "piece_fell_mm": [100.0],
+            "max_part_displacement_mm": 900.0, "stump_stayed": None,
+            "parts": [{"name": "left_back_leg", "displacement_mm": 900.0}],
+            "orphan_parts": []}
+
+
+m3, l3 = generate_anomaly(None, _fake_build, _tipped_physics, spec,
+                          llm=EscalLlm(), workdir="output/_test_repeat",
+                          sample_id="tipped_test")
+check("tipped outcome rejected (G5 still-standing)", m3 is None
+      and all(not l.accepted for l in l3))
 
 print("\nRESULT:", "ALL PASS" if fails == 0 else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

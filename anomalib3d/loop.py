@@ -67,24 +67,32 @@ RULES:
 7. FRACTURE PHYSICS (read before choosing frac):
    VERTICAL parts (a leg / panel / door -- the cut frees the fragment
    BELOW the cut, named <part>_stump): the stump already stands on the
-   ground, so it will NOT fall; piece_fell_mm stays ~0 no matter how you
-   change frac. The severe consequence is the CORNER DROPPING (tipped /
-   tilt_deg / com_drift_xy_mm), which only happens if the remaining
-   structure loses balance. If fracture at several fracs does not tip
-   the object, switch operator to remove (which removes all support from
-   that corner) -- do not repeat the same fracture params.
-   HORIZONTAL boards (a seat / tabletop / shelf): frac = width the stump
-   keeps; LOW frac (0.2) frees a large chunk that falls far (severe),
-   HIGH frac (0.8) frees a small corner chunk (mild).
+   ground, so it will NOT fall; the visible consequence is the freed
+   stump being knocked away or the damaged segment showing the cut.
+   HORIZONTAL boards (a seat / tabletop / shelf): frac = width the
+   stump keeps; LOW frac (0.2) frees a large chunk that falls far
+   (severe), HIGH frac (0.8) frees a small corner chunk (mild).
 8. The report may contain "_your_previous_calls": a list of your own
    exact calls so far, each with its physics outcome. NEVER repeat a
    call you already made: same operator + same part + same params will
    produce the identical result. Change something every time.
-9. Severity guidance (structural):
-   severe  : damage on a support part SHOULD show physical consequence
-             (tipped, or the freed fragment fell / the corner dropped)
-   moderate: some consequence, toppling either way
-   mild    : the object must stay standing (not tipped)
+9. HARD ACCEPTANCE RULES (the gates apply these automatically -- work
+   WITH them, not around them):
+   a. THE OBJECT MUST STILL STAND. A sample where the whole furniture
+      topples over (tipped=true) is REJECTED: a fallen chair is not
+      "a chair with a broken leg". Do NOT chase tipping -- never pick
+      params hoping the object falls over.
+   b. severe damage must show a PART-LEVEL consequence: a freed
+      fragment falls (>20mm) or a disconnected part gets knocked
+      over. If a fracture at one frac frees nothing (fragment lands
+      back in place, falls <20mm), try a DIFFERENT frac or part, or
+      use remove.
+   c. mild damage must stay subtle: no fragment falls far (>200mm).
+10. Severity guidance (structural):
+   severe  : big cut (frac far from 0.5) on a load-bearing part; the
+             freed fragment should drop clearly
+   moderate: medium cut; some consequence is fine, none is fine too
+   mild    : small cut or misalign; the object stays intact-looking
 """
 
 
@@ -116,10 +124,12 @@ class IterationLog:
 class MockLLM:
     """Deterministic fake LLM: runs the loop without any API.
 
-    Strategy: respect spec.part; iteration 0 tries remove(); if the
-    physics report shows no consequence and the target is severe,
-    escalate to fracture with a higher frac; otherwise accept (only
-    after the gates actually passed -- the loop enforces that anyway).
+    Strategy (aligned with the 2026-12-14 acceptance rules):
+    iteration 0 tries remove(); if severe and the damage showed no
+    PART-LEVEL consequence (nothing fell, nothing moved), escalate to
+    fracture with a different frac. NEVER chases tipping -- a tipped
+    object is a reject (G5), not a success. Otherwise accept (the loop
+    still verifies gates before honouring an accept).
     """
 
     def __init__(self, strategy: str = "remove_then_fracture"):
@@ -136,14 +146,21 @@ class MockLLM:
             return {"operator": "remove", "part": part,
                     "params": {"keep_socket": True},
                     "reasoning": "v0 smoke: remove the target part first"}
-        tipped = bool(report.get("tipped"))
+        # part-level consequence: a fragment fell, or an orphaned part
+        # (leg disconnected by the damage) actually moved
         fell = max(report.get("piece_fell_mm") or [0.0], default=0.0)
-        if not tipped and fell < 20.0 and spec.severity == "severe" \
+        orphans = report.get("orphan_parts") or []
+        by_name = {p.get("name", ""): p for p in report.get("parts", [])}
+        orphan_moved = any(
+            (by_name.get(nm) or {}).get("displacement_mm", 0.0) > 20.0
+            for nm in orphans)
+        no_consequence = (fell < 20.0 and not orphan_moved)
+        if no_consequence and spec.severity == "severe" \
                 and self._iter == 2:
             return {"operator": "fracture", "part": part,
-                    "params": {"frac": 0.75, "style": "brittle"},
-                    "reasoning": "removal showed no consequence; "
-                                 "escalate to a high fracture"}
+                    "params": {"frac": 0.35, "style": "brittle"},
+                    "reasoning": "no part-level consequence yet; "
+                                 "try a different cut"}
         return {"operator": "accept", "part": "-", "params": {},
                 "reasoning": "physics in target range"}
 
@@ -359,53 +376,80 @@ Be strict: an obviously floating slab is a hard fail."""
 def evaluate_gates(report: dict, spec: AnomalySpec) -> dict:
     """Turn the physics report into pass/fail + adjust hints.
 
-    v0.3 gates (structural modes):
-      G1 converged   : settle ended at rest (kinetic energy -> 0)
-      G2 severity    : severe damage on a support part must show physical
-                       consequence (tipped or large drift); mild must NOT
-      G3 no_artifact : no unexpected penetration blow-up / fly-away
-      G4 no_floating : after settle, every FREE fragment must rest on
-                       the ground or on another body; and the damaged
-                       part's remaining (welded) segment must not hang
-                       isolated in mid-air (the hinged-door case: cut a
-                       door low and the welded upper slab floats).
-    Surface modes: only G3 + convergence checked in v0.2 (geometry
-    measurement gates land with the vision checker in v0.3).
+    Acceptance criteria (user, 2026-12-14 evening -- verbatim intent):
+      * the anomaly must be a PART-LEVEL defect on a still-recognizable,
+        STILL-STANDING piece of furniture. If the whole object topples,
+        the sample is WRONG (a fallen chair is not "a chair missing a
+        leg") -> discard, no matter the severity.
+      * physical consequences happen at the PART level: freed fragments
+        fall and land somewhere plausible; disconnected legs get knocked
+        over (the settle now frees them via the contact graph, so the
+        sim can actually show this); a door upper slab hanging from its
+        side panel is FINE (doors hang on side attachments).
+      * anything left floating in mid-air with no contact at all is
+        still wrong.
+
+    Gates:
+      G1 converged    : settle ended at rest
+      G2 consequence  : the damage had a physical consequence at part
+                        level: a fragment fell (>20mm) or an orphaned
+                        part moved. severe REQUIRES this; moderate
+                        tolerates a no-consequence cut (mild defect);
+      G3 no_artifact  : no blow-up / fly-away
+      G4 no_floating  : nothing hangs isolated in mid-air (any real
+                        contact counts as connected -- doors on side
+                        panels are legal)
+      G5 still_standing: the object itself must NOT be tipped over
+                         (tilt <= 25deg, drift <= 120mm). Hard fail for
+                         every severity. Toppled = wrong anomaly.
     """
     gates = {}
     sev = spec.severity
     tipped = bool(report.get("tipped"))
     converged = bool(report.get("converged"))
-    drift = report.get("com_drift_xy_mm", 0.0)
     mode = (spec.mode or "")
 
     gates["G1_converged"] = converged
 
-    # physical consequence for severe structural damage: any of
-    # toppled / large drift / a freed fragment actually fell
+    # ---- part-level consequence: freed fragments + orphaned parts ----
     piece_fell = [v for v in (report.get("piece_fell_mm") or [])
                   if isinstance(v, (int, float))]
     fragment_consequence = any(v > 20.0 for v in piece_fell)
-    stump_freed = any(
-        p.get("kind") in ("stump", "piece") and p.get("piece")
-        for p in report.get("parts", []))
+    # orphan parts (legs cut off the frame by the damage): the settle
+    # freed them as real bodies; if one moved, the damage "did
+    # something" physically. A board shard bouncing off a leg counts.
+    orphan_moved = False
+    by_name = {p.get("name", ""): p for p in report.get("parts", [])}
+    orphans = report.get("orphan_parts") or []
+    for nm in orphans:
+        row = by_name.get(nm)
+        if row and row.get("displacement_mm", 0.0) > 20.0:
+            orphan_moved = True
+    consequence = fragment_consequence or orphan_moved
 
     if mode.startswith("structural") or mode == "auto":
         if sev == "severe":
-            gates["G2_severity"] = (tipped or drift > 120.0
-                                    or fragment_consequence)
+            # severe needs the damage to DO something -- at part level.
+            # A toppled object does NOT count (that is G5's business
+            # and G5 rejects it anyway).
+            gates["G2_consequence"] = consequence
         elif sev == "mild":
-            gates["G2_severity"] = not (tipped and drift > 200.0)
-        else:  # moderate: toppling allowed either way
-            gates["G2_severity"] = True
+            # mild: defect must not wreck the part -- nothing fell far
+            gates["G2_consequence"] = not any(v > 200.0 for v in piece_fell)
+        else:  # moderate: either way acceptable
+            gates["G2_consequence"] = True
     else:
-        gates["G2_severity"] = True
+        gates["G2_consequence"] = True
 
     parts = report.get("parts", [])
-    max_disp = max((p.get("displacement_mm", 0.0) for p in parts), default=0.0)
+    max_disp = max((p.get("displacement_mm", 0.0) for p in parts),
+                   default=0.0)
     gates["G3_no_artifact"] = max_disp < 3000.0 and converged
 
-    # ---- G4: nothing may hang in mid-air after settle ----
+    # ---- G4: nothing hangs isolated in mid-air ----
+    # ANY real contact counts as connected (side-panel attachment is a
+    # legal connection: a wardrobe door hangs on the cabinet side).
+    # What fails: a part with NO contact at all, hovering in the air.
     TOL = 10.0          # mm: "resting" means bottom within 10mm of support
     floaters = []
     for p in parts:
@@ -413,37 +457,24 @@ def evaluate_gates(report: dict, spec: AnomalySpec) -> dict:
         if bz is None:
             continue                      # older reports: skip the check
         nm = p.get("name", "")
-        if p.get("piece"):
-            # free fragment: must rest on the ground OR on another body
-            # (a shard lying on a lower shelf is fine)
-            contact_z = p.get("settled_touch_z") or {}
-            supported = any(contact_z.get(t)
-                            for t in (p.get("settled_touches") or []))
-            if bz > TOL and not supported:
-                floaters.append(f"{nm}(free,bottom={bz:.0f}mm)")
-        else:
-            # welded segment of the DAMAGED part: hovering only if no
-            # SUPPORTING contact at the settled pose. A touch counts as
-            # support only if the touching part extends below this
-            # segment's bottom (load-bearing from underneath). Side-
-            # slabs welded edge-on (door against cabinet side panel)
-            # and upward-adjacent slabs do not support anything.
-            is_damaged = ((getattr(spec, "part", "") or "") == nm)
-            touches = p.get("settled_touches")
-            contact_z = p.get("settled_touch_z")  # {name: does it reach below}
-            if touches is not None:
-                supporting = [t for t in touches
-                              if (contact_z or {}).get(t, False)]
-                unsupported = (not supporting and bz > TOL)
-            else:
-                unsupported = False        # older report: skip this check
-            if is_damaged and unsupported and not tipped:
-                floaters.append(f"{nm}(welded,bottom={bz:.0f}mm,"
-                                f"no supporting contact)")
+        touches = p.get("settled_touches")
+        has_contact = bool(touches)
+        if bz > TOL and not has_contact:
+            floaters.append(f"{nm}(bottom={bz:.0f}mm,contact={touches})")
     gates["G4_no_floating"] = not floaters
     gates["_floaters"] = floaters
 
-    gates["_all_pass"] = all(v for k, v in gates.items() if not k.startswith("_"))
+    # ---- G5: the object must still be STANDING ----
+    # A tipped object (tilt>25 / drift>120mm) is the WRONG anomaly:
+    # "a chair lying on the floor" hides the part-level defect the
+    # dataset is supposed to show. Hard fail for every severity.
+    gates["G5_still_standing"] = not tipped
+    if tipped:
+        gates["_why_tipped"] = (f"tilt={report.get('tilt_deg')}deg "
+                                f"drift={report.get('com_drift_xy_mm')}mm")
+
+    gates["_all_pass"] = all(v for k, v in gates.items()
+                             if not k.startswith("_"))
     return gates
 
 

@@ -161,6 +161,50 @@ def validate_assembly(glb_path: str, tol_mm: float = 2.0) -> dict:
     return out
 
 
+def _connected_components(parts):
+    """Group parts into contact-connected components (AABB gap <= 2mm).
+
+    Two parts are connected when their AABBs overlap or sit within
+    2mm on every axis (zoo parts are placed to touch). BFS over the
+    contact graph returns a list of components (each a list of part
+    dicts). A part touching NOTHING becomes a singleton component --
+    the caller decides it is a free body.
+    """
+    n = len(parts)
+    if n == 0:
+        return []
+    bounds = [p["mesh"].bounds for p in parts]
+    adj = [[] for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            ok = True
+            for ax in range(3):
+                d = max(bounds[i][0][ax] - bounds[j][1][ax],
+                        bounds[j][0][ax] - bounds[i][1][ax])
+                if d > 0.002:
+                    ok = False
+                    break
+            if ok:
+                adj[i].append(j)
+                adj[j].append(i)
+    seen = [False] * n
+    comps = []
+    for s in range(n):
+        if seen[s]:
+            continue
+        stack, comp = [s], []
+        seen[s] = True
+        while stack:
+            u = stack.pop()
+            comp.append(parts[u])
+            for v in adj[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        comps.append(comp)
+    return comps
+
+
 def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
            seconds=SETTLE_SECONDS) -> dict:
     """Run gravity settling. Returns the physics report dict.
@@ -178,59 +222,86 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
     if not parts:
         raise ValueError(f"no geometry in {glb_path}")
 
-    fixed = [p for p in parts if not p["name"].endswith(FREE_SUFFIXES)]
-    pieces = [p for p in parts if p["name"].endswith(FREE_SUFFIXES)]
+    # ---- connectivity-aware body layout ----
+    # OLD: name suffix decides weld/free -> every no-suffix part was
+    # welded into ONE rigid body even when a fracture disconnected it
+    # from the frame (stool/table: 4 legs keep standing straight while
+    # the freed board bounces off them -- physically absurd, the user
+    # called it out). NEW: welds follow the CONTACT GRAPH. Explicitly
+    # freed fragments (_stump/_piece) stay free; the remaining parts
+    # are grouped into CONNECTED COMPONENTS (AABB contact <= 2mm) and
+    # each component becomes its own rigid body. A leg that lost its
+    # seat becomes a free body: a falling board now knocks it over.
+    explicit_free = [p for p in parts
+                     if p["name"].endswith(FREE_SUFFIXES)]
+    rest = [p for p in parts
+            if not p["name"].endswith(FREE_SUFFIXES)]
+    parts_by_name = {p["name"]: p for p in parts}
+    components = _connected_components(rest)   # list of [part,...]
+    # orientation of every rest part in its component frame
+    rest_ids = {p["name"]: i for i, p in enumerate(rest)}
 
-    # ---- welded assembly inertia about its CoM ----
-    total = sum(p["mass"] for p in fixed) or 1e-6
-    com = np.zeros(3)
-    for p in fixed:
-        com += p["mass"] * np.asarray(p["mesh"].centroid)
-    com /= total
-    rmax = max(float(np.linalg.norm(
-        np.asarray(p["mesh"].vertices) - com, axis=1).max()) for p in fixed)
-    i0 = max(total * rmax ** 2 / 6.0, 1e-7)
+    body_specs = []     # [(body_name, [parts], is_free)]
+    for ci, comp in enumerate(components):
+        if len(comp) == 1:
+            # a lone part (no contact with anything else): a leg whose
+            # only connection was the fractured-away board -> free body
+            body_specs.append((f"free_{comp[0]['name']}", comp, True))
+        else:
+            body_specs.append((f"assembly_{ci}", comp, False))
+    # explicitly freed fragments (_stump / _piece) are ALWAYS free
+    # bodies regardless of contact (the operator cut them loose)
+    for p in explicit_free:
+        body_specs.append((f"free_{p['name']}", [p], True))
 
-    assets, geoms = [], []
-    for i, p in enumerate(fixed):
-        pos = np.asarray(p["mesh"].centroid) - com
-        name = f"m{i}"
-        tm = p["mesh"].copy()
-        tm.vertices = tm.vertices - np.asarray(p["mesh"].centroid)
-        tm.export(os.path.join(mesh_dir, f"{name}.obj"))
-        assets.append(f'<mesh name="{name}" file="{name}.obj"/>')
-        geoms.append(f'<geom type="mesh" mesh="{name}" '
-                     f'pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" '
-                     f'friction="0.8 0.005 0.0001" solref="0.01 1"/>')
-    body_pos = com + np.array([0, 0, DROP])
-    xml_core = f"""
-    <body name="assembly" pos="{body_pos[0]:.5f} {body_pos[1]:.5f} {body_pos[2]:.5f}">
-      <freejoint/>
-      <inertial pos="0 0 0" mass="{total:.4f}" diaginertia="{i0:.6f} {i0:.6f} {i0:.6f}"/>
-      {''.join(geoms)}
-    </body>"""
-    body_count = 1
-
-    for p in pieces:
-        i = len(assets)
-        name = f"m{i}"
-        tm = p["mesh"].copy()
-        c = np.asarray(tm.centroid)
-        tm.vertices = tm.vertices - c
-        tm.export(os.path.join(mesh_dir, f"{name}.obj"))
-        assets.append(f'<mesh name="{name}" file="{name}.obj"/>')
-        rm = max(float(np.linalg.norm(tm.vertices, axis=1).max()), 0.02)
-        mass = max(p["mass"], 1e-4)
-        body_count += 1
-        pos = c + np.array([0, 0, DROP])
-        kind = "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"
+    # ---- build one MuJoCo body per spec (welded component or free) ----
+    assets = []
+    xml_core = ""
+    body_meta = []        # rows for the report, one per body
+    # main assembly = the largest welded component (or the first)
+    main_idx = max(range(len(body_specs)),
+                   key=lambda k: sum(p["mass"] for p in body_specs[k][1]))
+    total_mass = 0.0
+    for bi, (bname, comp, is_free) in enumerate(body_specs):
+        mass = sum(p["mass"] for p in comp) or 1e-6
+        total_mass += mass
+        com = np.zeros(3)
+        for p in comp:
+            com += p["mass"] * np.asarray(p["mesh"].centroid)
+        com /= mass
+        geoms = []
+        for p in comp:
+            i = len(assets)
+            mname = f"m{i}"
+            tm = p["mesh"].copy()
+            if hasattr(tm, "to_mesh"):
+                tm = tm.to_mesh()
+            tm.vertices = tm.vertices - np.asarray(p["mesh"].centroid)
+            tm.export(os.path.join(mesh_dir, f"{mname}.obj"))
+            assets.append(f'<mesh name="{mname}" file="{mname}.obj"/>')
+            pos = np.asarray(p["mesh"].centroid) - com
+            geoms.append(f'<geom type="mesh" mesh="{mname}" '
+                         f'pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" '
+                         f'friction="0.8 0.005 0.0001" solref="0.01 1"/>')
+        rm = max(float(np.linalg.norm(
+            np.asarray(p["mesh"].vertices) - com, axis=1).max())
+            for p in comp) if comp else 0.02
+        i0 = max(mass * rm ** 2 / 6.0, 1e-7)
+        bpos = com + np.array([0, 0, DROP])
         xml_core += f"""
-    <body name="free_{p['name']}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}">
+    <body name="{bname}" pos="{bpos[0]:.5f} {bpos[1]:.5f} {bpos[2]:.5f}">
       <freejoint/>
       <inertial pos="0 0 0" mass="{mass:.4f}"
-                diaginertia="{mass*rm**2/6:.6f} {mass*rm**2/6:.6f} {mass*rm**2/6:.6f}"/>
-      <geom type="mesh" mesh="{name}" friction="0.8 0.005 0.0001" solref="0.01 1"/>
+                diaginertia="{i0:.6f} {i0:.6f} {i0:.6f}"/>
+      {''.join(geoms)}
     </body>"""
+        body_meta.append({
+            "body": bname, "parts": [p["name"] for p in comp],
+            "mass_kg": round(mass, 3), "is_free": is_free,
+            "com": com,
+            "main": bi == main_idx,
+        })
+    body_count = len(body_specs)
 
     xml = f"""
 <mujoco model="settle">
@@ -257,48 +328,50 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
             [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)]])
 
     ke = float(data.energy[1])
-    bid = model.body("assembly").id
+    # main body = the largest welded component (the object itself)
+    main_name = body_meta[main_idx]["body"]
+    main_meta = body_meta[main_idx]
+    bid = model.body(main_name).id
     pos = data.xpos[bid].copy()
     R = quat_to_mat(data.xquat[bid])
     tilt = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
-    drift = float(np.linalg.norm(pos[:2] - com[:2]) * 1000)
+    drift = float(np.linalg.norm(pos[:2] - main_meta["com"][:2]) * 1000)
 
     part_rows = []
-    for p in fixed:
-        final_c = pos + R @ (np.asarray(p["mesh"].centroid) - com)
-        # final bottom z of this part (world): rotate the part's local
-        # bottom offset and take min over vertices is expensive; the
-        # bbox corner approach: part bottom_z ~ final_c.z - half_extent_z
-        # exact enough for the floating check (tolerance is 10mm)
-        ext = p["mesh"].extents / 2.0
-        part_rows.append({
-            "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
-            "mass_kg": round(p["mass"], 3),
-            "displacement_mm": round(float(np.linalg.norm(
-                final_c - np.asarray(p["mesh"].centroid)) * 1000), 1),
-            "final_centroid_z_mm": round(float(final_c[2]) * 1000, 1),
-            "final_bottom_z_mm": round(
-                float(final_c[2] - ext[2]) * 1000, 1),
-            "piece": False})
-
     piece_fell = []
-    for p in pieces:
-        pid = model.body(f"free_{p['name']}").id
-        ppos = data.xpos[pid].copy()
-        fell = float(np.linalg.norm(ppos - np.asarray(p["mesh"].centroid)) * 1000)
-        ext = p["mesh"].extents / 2.0
-        # piece orientation may change; conservative bottom bound uses
-        # the max half-extent so a tilted piece never reads as floating
-        piece_fell.append(fell)
-        part_rows.append({
-            "name": p["name"], "raw_name": p.get("raw_name", p["name"]),
-            "mass_kg": round(p["mass"], 3),
-            "displacement_mm": round(fell, 1),
-            "final_centroid_z_mm": round(float(ppos[2]) * 1000, 1),
-            "final_bottom_z_mm": round(
-                float(ppos[2] - max(ext)) * 1000, 1),
-            "piece": True,
-            "kind": "stump" if p["name"].endswith(STUMP_SUFFIX) else "piece"})
+    for meta in body_meta:
+        pid = model.body(meta["body"]).id
+        bpos = data.xpos[pid].copy()
+        bR = quat_to_mat(data.xquat[pid])
+        is_main = meta["main"]
+        # "orphan" = a non-explicit part that lost all connection (a
+        # singleton component the contact graph cut loose). Parts of a
+        # multi-part welded component are structurally intact.
+        is_orphan = (meta["is_free"]
+                     and len(meta["parts"]) == 1
+                     and not meta["parts"][0].endswith(FREE_SUFFIXES))
+        for p in (parts_by_name[nm] for nm in meta["parts"]):
+            c0 = np.asarray(p["mesh"].centroid)
+            final_c = bpos + bR @ (c0 - meta["com"])
+            ext = p["mesh"].extents / 2.0
+            disp = float(np.linalg.norm(final_c - c0) * 1000)
+            if not is_main:
+                piece_fell.append(disp)
+            part_rows.append({
+                "name": p["name"],
+                "raw_name": p.get("raw_name", p["name"]),
+                "mass_kg": round(p["mass"], 3),
+                "displacement_mm": round(disp, 1),
+                "final_centroid_z_mm": round(float(final_c[2]) * 1000, 1),
+                "final_bottom_z_mm": round(
+                    float(final_c[2] - (max(ext) if not is_main
+                                        else ext[2])) * 1000, 1),
+                "piece": not is_main,
+                "kind": ("orphan" if is_orphan
+                         else "stump" if p["name"].endswith(STUMP_SUFFIX)
+                         else "piece" if p["name"].endswith(PIECE_SUFFIX)
+                         else "welded"),
+                "body": meta["body"]})
 
     max_disp = max((r["displacement_mm"] for r in part_rows), default=0.0)
     stump_stay = [r for r in part_rows if r.get("kind") == "stump"]
@@ -314,30 +387,38 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
     try:
         base, _ext = os.path.splitext(glb_path)
         settled_glb = base + "_settled.glb"
-        _export_settled_glb(model, data, fixed, pieces, com, settled_glb)
-        # support analysis on the settled geometry: is each welded part
-        # of the damaged assembly still SUPPORTED -- meaning it has a
-        # positive-volume contact with another part that reaches BELOW
-        # its own bottom (load-bearing). Side-welded shelves rest on the
-        # back board; a cut door's upper slab only touches the cabinet
-        # side panel edge-on -> no support -> G4 fails.
+        _export_settled_glb(model, data, body_meta, parts_by_name,
+                            settled_glb)
+        # support analysis on the settled geometry (G4 input):
+        # touches = any real contact; supports = load-bearing contact
         support = _settled_support_map(settled_glb)
+        # EXACT bottom-z from the settled geometry (the bbox-centroid
+        # estimate goes wrong for rotated pieces: a 735mm slab lying
+        # flat reads -646mm). G4 needs the true resting height.
+        settled_bounds = {p["name"]: p["mesh"].bounds
+                          for p in load_glb_parts(settled_glb)}
         for row in part_rows:
             st = support.get(row["name"])
             if st is not None:
                 row["settled_touches"] = [t for t, _z in st]
                 row["settled_touch_z"] = {
                     t: z for t, z in st if z is not None}
+            sb = settled_bounds.get(row["name"])
+            if sb is not None:
+                row["final_bottom_z_mm"] = round(float(sb[0][2]) * 1000, 1)
     except Exception as e:  # noqa: BLE001
         # baking is best-effort: the report (not the glb) drives gates
         settled_glb = None
         print(f"  [physics] settled-glb bake skipped: {type(e).__name__}: {e}")
 
+    orphans = [r["name"] for r in part_rows if r.get("kind") == "orphan"]
     report = {
         "glb": glb_path,
         "settled_glb": settled_glb,
         "n_bodies": body_count,
-        "total_mass_kg": round(total + sum(p["mass"] for p in pieces), 3),
+        "n_welded_components": len(body_specs),
+        "orphan_parts": orphans,
+        "total_mass_kg": round(total_mass, 3),
         "settle_seconds": seconds,
         "final_kinetic_energy_j": round(ke, 6),
         "converged": bool(ke < 5e-3),
@@ -397,15 +478,15 @@ def _settled_support_map(settled_glb: str) -> dict:
     return out
 
 
-def _export_settled_glb(model, data, fixed, pieces, com, out_path: str):
+def _export_settled_glb(model, data, body_meta, parts_by_name,
+                        out_path: str):
     """Write every part back at its FINAL MuJoCo pose (a fresh glb).
 
-    Coordinate chain (mesh was built Y-up by sand3d, physics ran Z-up):
-      world_final = body_xpos + body_xmat @ (mesh_centroid_offset)
-    Per part: the mesh was placed in the MuJoCo body at
-      pos = centroid - body_ref (assembly: CoM; pieces: their centroid)
-    so the final vertex = xmat @ (v_m - ref) + xpos, then Z-up -> Y-up
-    for glTF export.
+    Multi-body layout: each body (welded component or free fragment)
+    has its own xpos/xmat; every part of the body is transformed with
+    its body's pose around the body CoM:
+      v_final = xmat @ (v_world - body_com) + xpos
+    then Z-up -> Y-up for glTF export.
     """
     import trimesh
 
@@ -413,34 +494,18 @@ def _export_settled_glb(model, data, fixed, pieces, com, out_path: str):
     z2y = np.linalg.inv(y2z)
 
     scene = trimesh.Scene()
-    # assembly body: welded parts move rigidly together.
-    # MuJoCo assembled each part's geom at pos = centroid - com with the
-    # mesh itself in centroid-local coords. load_glb_parts gave us the
-    # mesh in WORLD coords (v_world). Body-frame vertex of the world
-    # point: v_body = v_world - com  (initially xpos == com + DROP, and
-    # xmat == I, so identity holds -- verified numerically).
-    bid = model.body("assembly").id
-    apos = data.xpos[bid].copy()
-    amat = data.xmat[bid].reshape(3, 3).copy()
-    for p in fixed:
-        tm = p["mesh"].copy()
-        if hasattr(tm, "to_mesh"):
-            tm = tm.to_mesh()
-        tm.vertices = (amat @ (tm.vertices - com).T).T + apos
-        scene.add_geometry(tm, node_name=p["name"],
-                           geom_name=p["name"])
-    for p in pieces:
-        pid = model.body(f"free_{p['name']}").id
-        ppos = data.xpos[pid].copy()
-        pmat = data.xmat[pid].reshape(3, 3).copy()
-        c = np.asarray(p["mesh"].centroid)
-        tm = p["mesh"].copy()
-        if hasattr(tm, "to_mesh"):
-            tm = tm.to_mesh()
-        # piece body origin = the piece's centroid (same identity arg)
-        tm.vertices = (pmat @ (tm.vertices - c).T).T + ppos
-        scene.add_geometry(tm, node_name=p["name"],
-                           geom_name=p["name"])
+    for meta in body_meta:
+        bid = model.body(meta["body"]).id
+        bpos = data.xpos[bid].copy()
+        bmat = data.xmat[bid].reshape(3, 3).copy()
+        bcom = meta["com"]
+        for nm in meta["parts"]:
+            p = parts_by_name[nm]
+            tm = p["mesh"].copy()
+            if hasattr(tm, "to_mesh"):
+                tm = tm.to_mesh()
+            tm.vertices = (bmat @ (tm.vertices - bcom).T).T + bpos
+            scene.add_geometry(tm, node_name=nm, geom_name=nm)
     scene.apply_transform(z2y)      # back to Y-up for glTF
     scene.export(out_path)
 
