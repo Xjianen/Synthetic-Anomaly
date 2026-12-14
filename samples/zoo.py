@@ -70,10 +70,14 @@ def chair(without=frozenset(), shifts=None, fractures=None):
         dx = dy = dz = 0.0
         if "back_panel" in shifts:
             dx, dy, dz = shifts["back_panel"]
+        # s3d.at() places the box by its BOTTOM centre (verified by GLB
+        # probe): z = the height of the panel's BOTTOM edge. Pre-fix the
+        # z included +BACK_H/2 (center math) which floated the panel
+        # 225 mm above the seat.
         children.append(s3d.at(
             s3d.box("back_panel", w=W, h=BACK_H, d=BACK_T),
             x=dx, y=-D / 2 + BACK_T + dy,
-            z=LEG_H + SEAT_T + BACK_H / 2 + dz,
+            z=LEG_H + SEAT_T + dz,
             rx=-RAKE))
     return s3d.assembly("chair", *children)
 

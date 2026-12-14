@@ -1,24 +1,29 @@
-"""Blender rendering: multi-view turntable renders of a GLB.
+"""Blender rendering: multi-view turntable renders of a GLB (+ masks).
 
 Shells out to the server's Blender (CLI background mode) -- no bpy import
 needed on our side, any Blender 3.x/4.x works:
 
-    blender --background --python render_views.py -- in.glb out_dir n
+    blender --background --python render_views.py -- in.glb out_dir n [frags]
 
 Renders n equally spaced azimuth views at a fixed elevation plus one
 hero 3/4 high view. Transparent background, neutral studio lighting,
 per-part colored materials, Cycles shadow-catcher ground.
 
-Hardening (2026-12-12 evening):
-  * Blender may exit 0 even when the --python script RAISED -- so the
-    wrapper checks an explicit FSR_RENDERED marker in stdout AND the
-    PNG files on disk, not just the return code; on any failure the
-    full stdout/stderr tails are dumped so the real error is visible.
-  * The whole embedded script body runs under try/except with a forced
-    sys.exit(1) on error.
-  * NO manual Y-up rotation: Blender's glTF importer already converts
-    Y-up -> Z-up (verified on 4.3). The old manual rotation was a
-    double fix that tipped objects over.
+If a comma-separated fragment list is passed, a MASK pass follows the
+RGB pass: only the fragment objects stay visible (flat white emission,
+black opaque background, no ground, Standard view transform) -- the
+per-pixel ground-truth anomaly-region mask for training/evaluation.
+
+Hardening log:
+  2026-12-12  FSR_RENDERED marker + PNG double check; Blender exits 0
+              even when the --python script raised; stdout/stderr tails
+              dumped on failure; no manual Y-up rotation (importer does it).
+  2026-12-14  material assignment no longer silently degrades: the old
+              code looked up the node BY NAME ("Principled BSDF") which
+              fails on localized Blender builds -> every part rendered
+              factory-gray (saturation measured 0.000 on server). Node
+              is now found BY TYPE (locale-independent) and a missing
+              Principled node RAISES so gray renders can never pass.
 """
 from __future__ import annotations
 
@@ -32,9 +37,19 @@ RENDER_SCRIPT = r'''
 import bpy, sys, os, math, traceback
 import mathutils
 
+def find_bsdf(mat):
+    """Principled BSDF node BY TYPE -- name lookup breaks on localized
+    Blender builds (server rendered all-gray because nodes.get(
+    "Principled BSDF") returned None). Raises if absent: gray must die."""
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            return n
+    raise RuntimeError("no Principled BSDF node in material " + mat.name)
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:]
     glb, out_dir, n = argv[0], argv[1], int(argv[2])
+    frags = [s.strip() for s in argv[3].split(",")] if len(argv) > 3 and argv[3] else []
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=glb)
@@ -44,9 +59,6 @@ def main():
         raise RuntimeError("no meshes imported")
 
     # ---- materials: deterministic per-part palette ----
-    # sand3d exports raw meshes without materials -> gray renders. Give
-    # every object a deterministic colored material (md5 of its name) so
-    # part boundaries are VISIBLE and consistent across views.
     import hashlib
     palette = [
         (0.72, 0.55, 0.35), (0.45, 0.32, 0.20), (0.60, 0.48, 0.30),
@@ -54,22 +66,15 @@ def main():
         (0.70, 0.40, 0.30), (0.40, 0.52, 0.38),
     ]
     for i, o in enumerate(objs):
-        try:
-            h = int(hashlib.md5(o.name.encode()).hexdigest(), 16)
-            col = palette[(h + i) % len(palette)]
-            mat = bpy.data.materials.new(name=f"m_{o.name[:40]}")
-            mat.use_nodes = True
-            bsdf = mat.node_tree.nodes.get("Principled BSDF")
-            if bsdf:
-                bsdf.inputs["Base Color"].default_value = (*col, 1.0)
-                bsdf.inputs["Roughness"].default_value = 0.65
-            o.data.materials.clear()
-            o.data.materials.append(mat)
-        except Exception:
-            # degrade gracefully: a gray render beats NO render -- the
-            # batch must not die on version-specific material API quirks
-            print("material skipped for", o.name,
-                  traceback.format_exc(limit=1))
+        h = int(hashlib.md5(o.name.encode()).hexdigest(), 16)
+        col = palette[(h + i) % len(palette)]
+        mat = bpy.data.materials.new(name=f"m_{o.name[:40]}")
+        mat.use_nodes = True
+        bsdf = find_bsdf(mat)
+        bsdf.inputs["Base Color"].default_value = (*col, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.65
+        o.data.materials.clear()
+        o.data.materials.append(mat)
 
     bb = [o.matrix_world @ mathutils.Vector(c)
           for o in objs for c in (o.bound_box[0], o.bound_box[6])]
@@ -97,35 +102,31 @@ def main():
     scene.render.film_transparent = True
 
     # ---- shadow-catcher ground: contact shadows, transparent bg ----
-    try:
-        bpy.ops.mesh.primitive_plane_add(size=r * 6,
-                                         location=(cx, cy, lo.z - 0.002))
-        ground = bpy.context.active_object
-        ground.name = "ground_shadow"
-        if scene.render.engine == "CYCLES":
-            gmat = bpy.data.materials.new("shadow_only")
-            gmat.use_nodes = True
-            for n_ in list(gmat.node_tree.nodes):
-                if n_.type == "BSDF_PRINCIPLED":
-                    gmat.node_tree.nodes.remove(n_)
-            trans = gmat.node_tree.nodes.new("ShaderNodeBsdfTransparent")
-            out_ = gmat.node_tree.nodes.get("Material Output")
-            gmat.node_tree.links.new(trans.outputs["BSDF"],
-                                     out_.inputs["Surface"])
-            ground.data.materials.append(gmat)
-            try:
-                ground.is_shadow_catcher = True
-            except Exception:
-                pass
-        else:
-            gmat = bpy.data.materials.new("ground_plane")
-            gmat.use_nodes = True
-            b_ = gmat.node_tree.nodes.get("Principled BSDF")
-            if b_:
-                b_.inputs["Base Color"].default_value = (0.85, 0.85, 0.85, 1.0)
-            ground.data.materials.append(gmat)
-    except Exception:
-        print("ground shadow skipped:", traceback.format_exc(limit=1))
+    bpy.ops.mesh.primitive_plane_add(size=r * 6,
+                                     location=(cx, cy, lo.z - 0.002))
+    ground = bpy.context.active_object
+    ground.name = "ground_shadow"
+    if scene.render.engine == "CYCLES":
+        gmat = bpy.data.materials.new("shadow_only")
+        gmat.use_nodes = True
+        for n_ in list(gmat.node_tree.nodes):
+            if n_.type == "BSDF_PRINCIPLED":
+                gmat.node_tree.nodes.remove(n_)
+        trans = gmat.node_tree.nodes.new("ShaderNodeBsdfTransparent")
+        out_ = [n for n in gmat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"][0]
+        gmat.node_tree.links.new(trans.outputs["BSDF"],
+                                 out_.inputs["Surface"])
+        ground.data.materials.append(gmat)
+        try:
+            ground.is_shadow_catcher = True
+        except Exception:
+            pass
+    else:
+        gmat = bpy.data.materials.new("ground_plane")
+        gmat.use_nodes = True
+        b_ = find_bsdf(gmat)
+        b_.inputs["Base Color"].default_value = (0.85, 0.85, 0.85, 1.0)
+        ground.data.materials.append(gmat)
 
     cam_data = bpy.data.cameras.new("cam")
     cam = bpy.data.objects.new("cam", cam_data)
@@ -149,18 +150,70 @@ def main():
     views = [(i * 360.0 / n, 22.0, f"view_{i:02d}") for i in range(n)]
     views.append((45.0, 55.0, "hero"))
 
-    for az, el, nm in views:
+    def cam_pose(az, el, d):
         a, e = math.radians(az), math.radians(el)
-        d = r * 3.0
         cam.location = (cx + d * math.cos(e) * math.cos(a),
                         cy + d * math.cos(e) * math.sin(a),
                         cz + d * math.sin(e))
         direction = mathutils.Vector((cx, cy, cz)) - cam.location
         cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+    # ---- RGB pass ----
+    for az, el, nm in views:
+        cam_pose(az, el, r * 3.0)
         scene.render.filepath = os.path.join(out_dir, f"{nm}.png")
         bpy.ops.render.render(write_still=True)
 
-    print("FSR_RENDERED", len(views))
+    # ---- MASK pass: only the anomaly fragments, flat white, black bg ----
+    n_masks = 0
+    if frags:
+        mask_dir = os.path.join(out_dir, "masks")
+        os.makedirs(mask_dir, exist_ok=True)
+        keep = set(frags)
+        shown = []
+        for o in objs:
+            base = o.name  # glTF import keeps the sand3d part name
+            if base in keep or any(base.startswith(f + ".") for f in keep):
+                shown.append(o)
+        if not shown:
+            raise RuntimeError("mask pass: no fragment object found for "
+                               + ",".join(frags))
+        for o in objs:
+            o.hide_render = o not in shown
+        ground.hide_render = True
+        # flat-white emission material: lighting-independent mask
+        mmat = bpy.data.materials.new("mask_white")
+        mmat.use_nodes = True
+        for n_ in list(mmat.node_tree.nodes):
+            if n_.type == "BSDF_PRINCIPLED":
+                mmat.node_tree.nodes.remove(n_)
+        em = mmat.node_tree.nodes.new("ShaderNodeEmission")
+        em.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        em.inputs["Strength"].default_value = 1.0
+        out_ = [n for n in mmat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"][0]
+        mmat.node_tree.links.new(em.outputs["Emission"], out_.inputs["Surface"])
+        for o in shown:
+            o.data.materials.clear()
+            o.data.materials.append(mmat)
+        scene.render.film_transparent = False       # opaque black bg
+        saved_engine = scene.view_settings.view_transform
+        try:
+            scene.view_settings.view_transform = "Standard"
+        except Exception:
+            pass
+        old_samples = scene.cycles.samples if hasattr(scene, "cycles") else None
+        if hasattr(scene, "cycles"):
+            scene.cycles.samples = 1                 # flat color, no AA noise
+        for az, el, nm in views:
+            cam_pose(az, el, r * 3.0)
+            scene.render.filepath = os.path.join(mask_dir, f"{nm}.png")
+            bpy.ops.render.render(write_still=True)
+            n_masks += 1
+        if old_samples is not None:
+            scene.cycles.samples = old_samples
+        scene.view_settings.view_transform = saved_engine
+
+    print("FSR_RENDERED", len(views), "masks", n_masks)
 
 try:
     main()
@@ -175,8 +228,13 @@ except Exception:
 
 
 def render_views(glb_path: str, out_dir: str, n_views: int = 4,
-                 blender_bin: str = "blender") -> list:
+                 blender_bin: str = "blender",
+                 fragments: list = None) -> list:
     """Shell out to Blender. Returns list of rendered PNG paths.
+
+    fragments: if given (anomaly fragment part names), a masks/ subdir
+    is rendered too -- only the fragments visible, flat white on black:
+    the per-pixel ground-truth anomaly mask, one per view.
 
     Success criterion: FSR_RENDERED marker in stdout AND PNGs on disk
     (Blender can exit 0 even when the embedded script raised). On
@@ -188,14 +246,20 @@ def render_views(glb_path: str, out_dir: str, n_views: int = 4,
         tf.write(RENDER_SCRIPT)
         script = tf.name
     try:
+        frag_arg = ",".join(fragments) if fragments else ""
         cmd = [blender_bin, "--background", "--python", script, "--",
                os.path.abspath(glb_path), os.path.abspath(out_dir),
-               str(n_views)]
+               str(n_views), frag_arg]
         print(f"  [render] {os.path.basename(glb_path)} -> "
-              f"{os.path.basename(out_dir.rstrip('/'))}/ ({n_views}+1 views)")
+              f"{os.path.basename(out_dir.rstrip('/'))}/ "
+              f"({n_views}+1 views"
+              f"{', +masks' if frag_arg else ''})")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         outs = sorted(f for f in os.listdir(out_dir) if f.endswith(".png"))
-        if r.returncode != 0 or "FSR_RENDERED" not in r.stdout or not outs:
+        ok = (r.returncode == 0 and "FSR_RENDERED" in r.stdout and outs
+              and (not frag_arg
+                   or "masks 0" not in r.stdout))
+        if not ok:
             print(f"  !! blender render failed for {glb_path} "
                   f"(rc={r.returncode}, pngs={len(outs)})")
             print("  ---- blender stdout tail ----")

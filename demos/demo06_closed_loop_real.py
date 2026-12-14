@@ -93,6 +93,21 @@ def run_one(category: str, part: str, severity: str, mode: str,
     os.makedirs(sample_dir, exist_ok=True)
     t0 = time.time()
 
+    # ---- keep the NORMAL reference alongside the anomaly ----
+    # (dataset coherence: each sample dir carries its own control)
+    s3d.empty_scene()
+    normal = zoo.BUILDERS[category]()
+    normal_glb = os.path.join(sample_dir, "normal.glb")
+    s3d.export(normal, normal_glb)
+
+    # ---- sanity gate: the NORMAL sample must be a valid assembly ----
+    # (catches geometry-authoring bugs like the floating back panel;
+    # a broken normal is a broken dataset -> reject the whole job)
+    va = phys.validate_assembly(normal_glb)
+    if not va["valid"]:
+        raise ValueError(f"normal {category} failed assembly validation: "
+                         f"floating={va['floating']} -- job rejected")
+
     spec = AnomalySpec(
         part=part, mode=mode, severity=severity,
         parts=parts,
@@ -154,17 +169,34 @@ def run_one(category: str, part: str, severity: str, mode: str,
               f"({'->'.join(row['llm_calls'])}) "
               f"tipped={rep.get('tipped')} fell={rep.get('piece_fell_mm')}")
 
-    # optional render of the final sample (kept or not -- visual evidence)
-    if render and os.path.exists(os.path.join(sample_dir, "anomaly.glb")):
+    # optional render: anomaly RGB+mask AND the normal reference
+    if render:
         try:
             from samples.render_views import render_views
-            render_views(os.path.join(sample_dir, "anomaly.glb"),
-                         os.path.join(sample_dir, "renders"),
-                         n_views, blender_bin)
-            row["rendered"] = True
+            if manifest:
+                frags = manifest.records[0].operator_args.get("fragments")
+                op = manifest.records[0].operator
+                # REMOVE semantics: the damaged part is GONE from the
+                # anomaly glb -- render its mask from the NORMAL sample
+                # instead ("what should be here but is missing": the
+                # standard missing-region annotation).
+                mask_src = (normal_glb if op == "remove"
+                            else os.path.join(sample_dir, "anomaly.glb"))
+                render_views(mask_src,
+                             os.path.join(sample_dir, "renders"),
+                             n_views, blender_bin, fragments=frags)
+                row["rendered"] = True
         except Exception as e:  # noqa: BLE001
             row["rendered"] = False
             row["render_error"] = str(e)[:200]
+        # normal reference render (plain RGB, no mask pass)
+        try:
+            from samples.render_views import render_views
+            render_views(normal_glb,
+                         os.path.join(sample_dir, "renders_normal"),
+                         n_views, blender_bin)
+        except Exception as e:  # noqa: BLE001
+            row["render_normal_error"] = str(e)[:200]
     return row
 
 

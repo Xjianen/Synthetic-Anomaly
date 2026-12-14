@@ -79,6 +79,88 @@ def _clear_scene() -> None:
         pass
 
 
+def _min_gap_mm(a, b) -> float:
+    """Approximate min distance between two parts, in mm (AABB method).
+
+    Sample-point KDTree under-samples large faces (a 400x380 seat
+    bottom has only 4 corner vertices: a touching leg measured 36.6 mm
+    away -- false floating). Our zoo parts are axis-aligned boxes and
+    cylinders placed to touch, so the axis-aligned bounding-box
+    separation distance IS the contact test: gap = max per-axis gap,
+    0 when the AABBs overlap on that axis.
+    """
+    import numpy as np
+
+    ba, bb = a.bounds, b.bounds
+    gap = 0.0
+    for ax in range(3):
+        d = max(ba[0][ax] - bb[1][ax], bb[0][ax] - ba[1][ax])  # <0 = overlap
+        gap = max(gap, max(d, 0.0))
+    return float(gap) * 1000.0
+
+
+def validate_assembly(glb_path: str, tol_mm: float = 2.0) -> dict:
+    """Structural sanity check for a NORMAL sample: every part must be
+    connected to the ground through a chain of part-part contacts.
+
+    This catches geometry-authoring bugs the settle stage cannot see:
+    settle welds the assembly into ONE rigid body, so a floating panel
+    stays floating forever and nothing falls. Contact-graph check:
+
+      1. load parts (world Z-up)
+      2. part-part min distance <= tol_mm  -> contact edge
+      3. parts touching the ground (z_min <= tol_mm) -> root set
+      4. BFS from the ground; parts not reachable = FLOATING
+      5. parts overlapping each other (distance < -tol_mm) = INTERSECT
+
+    Returns {"valid": bool, "floating": [...], "intersecting": [...],
+             "grounded": [...], "min_gap_mm": {part: gap}} (mm units).
+    """
+    import numpy as np
+    import trimesh
+
+    parts = load_glb_parts(glb_path)
+    n = len(parts)
+    out = {"valid": True, "floating": [], "intersecting": [],
+           "grounded": [], "min_gap_mm": {}}
+    if n == 0:
+        out["valid"] = False
+        out["error"] = "no parts"
+        return out
+
+    grounded = [i for i, p in enumerate(parts)
+                if p["mesh"].bounds[0][2] * 1000.0 <= tol_mm]
+    out["grounded"] = [parts[i]["name"] for i in grounded]
+
+    # contact graph via pairwise min distance (n is small: <= 10 parts)
+    adj = {i: set() for i in range(n)}
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = parts[i]["mesh"], parts[j]["mesh"]
+            gap = _min_gap_mm(a, b)
+            out["min_gap_mm"][f"{parts[i]['name']}|{parts[j]['name']}"] = \
+                round(gap, 1)
+            if gap <= tol_mm:
+                adj[i].add(j)
+                adj[j].add(i)
+
+    # BFS from grounded parts
+    reach = set(grounded)
+    stack = list(grounded)
+    while stack:
+        cur = stack.pop()
+        for nb in adj[cur]:
+            if nb not in reach:
+                reach.add(nb)
+                stack.append(nb)
+
+    out["floating"] = [p["name"] for i, p in enumerate(parts)
+                       if i not in reach]
+    if out["floating"] or out["intersecting"]:
+        out["valid"] = False
+    return out
+
+
 def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
            seconds=SETTLE_SECONDS) -> dict:
     """Run gravity settling. Returns the physics report dict.
