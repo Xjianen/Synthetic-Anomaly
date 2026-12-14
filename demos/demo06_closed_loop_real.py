@@ -141,14 +141,46 @@ def run_one(category: str, part: str, severity: str, mode: str,
            "seconds": round(time.time() - t0, 1)}
 
     if manifest is None:
-        # user rule: anything not physically plausible after
-        # MAX_ITERATIONS gets DELETED -- only gate-passing models are
-        # kept. The summary CSV row below is the only trace left.
+        # user rule: only gate-passing models are kept. Discarded
+        # samples are moved OUT of the dataset root into _discarded/
+        # (no bulk rmtree: sandbox/ops safety + the failure evidence
+        # stays inspectable for tuning the gates). The CSV row records
+        # the discard regardless.
         row["reason"] = "discarded (no iteration passed gates)"
-        import shutil
-        shutil.rmtree(sample_dir, ignore_errors=True)
+        # render the LAST physics outcome as visual evidence of WHY the
+        # gates rejected it (runs before the move; best-effort)
+        if render:
+            last = next((l for l in reversed(logs)
+                         if (l.outcome or {}).get("report", {})
+                         .get("settled_glb")), None)
+            if last is not None:
+                src = last.outcome["report"]["settled_glb"]
+                ev = last.outcome["report"]
+                try:
+                    import shutil as _sh
+                    _sh.copy(src, os.path.join(sample_dir,
+                                               "anomaly.glb"))
+                    from samples.render_views import render_views
+                    render_views(os.path.join(sample_dir, "anomaly.glb"),
+                                 os.path.join(sample_dir, "renders"),
+                                 n_views, blender_bin)
+                    row["evidence_rendered"] = True
+                except Exception as e:  # noqa: BLE001
+                    row["evidence_render_error"] = str(e)[:150]
+        try:
+            import shutil
+            graveyard = os.path.join(out_root, "_discarded")
+            os.makedirs(graveyard, exist_ok=True)
+            dst = os.path.join(graveyard, sid)
+            if os.path.exists(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            shutil.move(sample_dir, dst)
+        except Exception as e:  # noqa: BLE001
+            # even moving failed -- leave it, CSV still marks discarded
+            row["discard_move_error"] = str(e)[:120]
         print(f"  [{sid}] DISCARDED after {len(logs)} iterations "
-              f"(artifacts deleted)")
+              f"(moved to _discarded/"
+              f"{'+evidence' if row.get('evidence_rendered') else ''})")
         return row
     else:
         # final GLB = the accepted iteration's file
@@ -233,9 +265,14 @@ def run_one(category: str, part: str, severity: str, mode: str,
                                      f"{verdict.get('reason', '')[:120]}")
                     manifest = None
                     import shutil
-                    shutil.rmtree(sample_dir, ignore_errors=True)
+                    graveyard = os.path.join(out_root, "_discarded")
+                    os.makedirs(graveyard, exist_ok=True)
+                    dst = os.path.join(graveyard, sid)
+                    if os.path.exists(dst):
+                        shutil.rmtree(dst, ignore_errors=True)
+                    shutil.move(sample_dir, dst)
                     print(f"  [{sid}] DISCARDED by vision recheck "
-                          f"({verdict.get('reason', '')[:100]})")
+                          f"(moved to _discarded/)")
             except Exception as e:  # noqa: BLE001
                 # soft gate: infrastructure errors do not kill samples
                 row["vision_error"] = str(e)[:200]
@@ -247,7 +284,9 @@ def main():
     ap.add_argument("--llm", choices=("mock", "real"), default="mock")
     ap.add_argument("--categories", nargs="*", default=["chair", "stool"])
     ap.add_argument("--parts", nargs="*", default=[],
-                    help="restrict parts (default: one demo part per category)")
+                    help="part names, or 'category:part' tokens for "
+                         "cross-category batches (default: one demo "
+                         "part per category)")
     ap.add_argument("--severe", action="store_true",
                     help="use severity=severe (default moderate)")
     ap.add_argument("--mode", default="structural",
@@ -279,13 +318,30 @@ def main():
                  "stool": "seat", "shelf": "shelf_middle",
                  "wardrobe": "door_left"}
 
+    # --parts tokens:
+    #   "category:part"  -> one explicit job (enables cross-category
+    #                       batches, e.g. --parts chair:seat shelf_top)
+    #   "part"           -> expanded for EVERY --categories entry
+    #   (empty)          -> one demo part per --categories entry
     jobs = []
-    for cat in args.categories:
-        if cat not in zoo.CATALOG:
-            sys.exit(f"unknown category '{cat}'; choices: {zoo.CATALOG}")
-        parts = args.parts or [demo_part[cat]]
-        for p in parts:
+    for token in args.parts:
+        if ":" in token:
+            cat, p = token.split(":", 1)
+            if cat not in zoo.CATALOG:
+                sys.exit(f"unknown category '{cat}' in '{token}'; "
+                         f"choices: {zoo.CATALOG}")
             jobs.append((cat, p))
+        else:
+            for cat in args.categories:
+                if cat not in zoo.CATALOG:
+                    sys.exit(f"unknown category '{cat}'; "
+                             f"choices: {zoo.CATALOG}")
+                jobs.append((cat, token))
+    if not args.parts:
+        for cat in args.categories:
+            if cat not in zoo.CATALOG:
+                sys.exit(f"unknown category '{cat}'; choices: {zoo.CATALOG}")
+            jobs.append((cat, demo_part[cat]))
 
     print(f"[demo06] {len(jobs)} closed-loop runs "
           f"(severity={severity}, render={'on' if args.render else 'off'})\n")
