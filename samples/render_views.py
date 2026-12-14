@@ -50,6 +50,7 @@ def main():
     argv = sys.argv[sys.argv.index("--") + 1:]
     glb, out_dir, n = argv[0], argv[1], int(argv[2])
     frags = [s.strip() for s in argv[3].split(",")] if len(argv) > 3 and argv[3] else []
+    mask_glb = argv[4] if len(argv) > 4 and argv[4] else glb
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=glb)
@@ -167,6 +168,33 @@ def main():
     # ---- MASK pass: only the anomaly fragments, flat white, black bg ----
     n_masks = 0
     if frags:
+        # REPLACE the scene with the mask source when it differs
+        # (REMOVE anomalies: the missing part only exists in the normal
+        # sample; mask_glb defaults to the same anomaly file)
+        if os.path.abspath(mask_glb) != os.path.abspath(glb):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.import_scene.gltf(filepath=mask_glb)
+            objs = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+            # ground/camera/lights are gone after the reset: rebuild them
+            bb = [o.matrix_world @ mathutils.Vector(c)
+                  for o in objs for c in (o.bound_box[0], o.bound_box[6])]
+            lo = mathutils.Vector((min(v.x for v in bb), min(v.y for v in bb),
+                                   min(v.z for v in bb)))
+            hi = mathutils.Vector((max(v.x for v in bb), max(v.y for v in bb),
+                                   max(v.z for v in bb)))
+            cx, cy, cz = (lo + hi) / 2.0
+            r = max((hi - lo).length, 0.5) * 1.1
+            bpy.ops.mesh.primitive_plane_add(size=r * 6,
+                                             location=(cx, cy, lo.z - 0.002))
+            ground = bpy.context.active_object
+            ground.name = "ground_shadow"
+            cam_data2 = bpy.data.cameras.new("cam2")
+            cam = bpy.data.objects.new("cam2", cam_data2)
+            bpy.context.scene.collection.objects.link(cam)
+            bpy.context.scene.camera = cam
+            cam_data2.lens = 50
+        else:
+            cam_data2 = cam_data
         mask_dir = os.path.join(out_dir, "masks")
         os.makedirs(mask_dir, exist_ok=True)
         keep = set(frags)
@@ -195,23 +223,24 @@ def main():
         for o in shown:
             o.data.materials.clear()
             o.data.materials.append(mmat)
-        scene.render.film_transparent = False       # opaque black bg
-        saved_engine = scene.view_settings.view_transform
+        bpy.context.scene.render.film_transparent = False   # opaque black bg
+        saved_engine = bpy.context.scene.view_settings.view_transform
         try:
-            scene.view_settings.view_transform = "Standard"
+            bpy.context.scene.view_settings.view_transform = "Standard"
         except Exception:
             pass
-        old_samples = scene.cycles.samples if hasattr(scene, "cycles") else None
-        if hasattr(scene, "cycles"):
-            scene.cycles.samples = 1                 # flat color, no AA noise
+        old_samples = (bpy.context.scene.cycles.samples
+                       if hasattr(bpy.context.scene, "cycles") else None)
+        if hasattr(bpy.context.scene, "cycles"):
+            bpy.context.scene.cycles.samples = 1
         for az, el, nm in views:
             cam_pose(az, el, r * 3.0)
-            scene.render.filepath = os.path.join(mask_dir, f"{nm}.png")
+            bpy.context.scene.render.filepath = os.path.join(mask_dir, f"{nm}.png")
             bpy.ops.render.render(write_still=True)
             n_masks += 1
         if old_samples is not None:
-            scene.cycles.samples = old_samples
-        scene.view_settings.view_transform = saved_engine
+            bpy.context.scene.cycles.samples = old_samples
+        bpy.context.scene.view_settings.view_transform = saved_engine
 
     print("FSR_RENDERED", len(views), "masks", n_masks)
 
@@ -229,12 +258,16 @@ except Exception:
 
 def render_views(glb_path: str, out_dir: str, n_views: int = 4,
                  blender_bin: str = "blender",
-                 fragments: list = None) -> list:
+                 fragments: list = None,
+                 mask_glb: str = None) -> list:
     """Shell out to Blender. Returns list of rendered PNG paths.
 
     fragments: if given (anomaly fragment part names), a masks/ subdir
     is rendered too -- only the fragments visible, flat white on black:
     the per-pixel ground-truth anomaly mask, one per view.
+    mask_glb: source for the MASK pass (default: glb_path). REMOVE
+    anomalies no longer contain the damaged part, so their mask renders
+    from the NORMAL sample; the RGB pass still uses glb_path.
 
     Success criterion: FSR_RENDERED marker in stdout AND PNGs on disk
     (Blender can exit 0 even when the embedded script raised). On
@@ -247,9 +280,10 @@ def render_views(glb_path: str, out_dir: str, n_views: int = 4,
         script = tf.name
     try:
         frag_arg = ",".join(fragments) if fragments else ""
+        mask_src = os.path.abspath(mask_glb or glb_path)
         cmd = [blender_bin, "--background", "--python", script, "--",
                os.path.abspath(glb_path), os.path.abspath(out_dir),
-               str(n_views), frag_arg]
+               str(n_views), frag_arg, mask_src]
         print(f"  [render] {os.path.basename(glb_path)} -> "
               f"{os.path.basename(out_dir.rstrip('/'))}/ "
               f"({n_views}+1 views"

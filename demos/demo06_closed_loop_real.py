@@ -145,11 +145,7 @@ def run_one(category: str, part: str, severity: str, mode: str,
     else:
         # final GLB = the accepted iteration's file
         final_it = max((l.iteration for l in logs if l.accepted), default=0)
-        glb = os.path.join(sample_dir, f"iter_{final_it}.glb")
         final_glb = os.path.join(sample_dir, "anomaly.glb")
-        if os.path.exists(glb) and not os.path.exists(final_glb):
-            import shutil
-            shutil.copy(glb, final_glb)
         manifest.artifacts = {"glb": final_glb}
 
         # full physics report of the accepted iteration
@@ -160,6 +156,16 @@ def run_one(category: str, part: str, severity: str, mode: str,
                   encoding="utf-8") as f:
             json.dump(logs[final_it].outcome, f, ensure_ascii=False,
                       indent=2)
+
+        # the SETTLED glb (final poses baked) is the render source: a
+        # broken piece frozen mid-air looks like a normal object in
+        # renders; the settled state shows the physical consequence
+        # (tipped chair lies down, freed piece rests where it fell)
+        settled_src = rep.get("settled_glb") or os.path.join(
+            sample_dir, f"iter_{final_it}.glb")
+        if os.path.exists(settled_src) and not os.path.exists(final_glb):
+            import shutil
+            shutil.copy(settled_src, final_glb)
 
         manifest.save(os.path.join(sample_dir, "manifest.json"))
         row["tipped"] = rep.get("tipped")
@@ -176,15 +182,16 @@ def run_one(category: str, part: str, severity: str, mode: str,
             if manifest:
                 frags = manifest.records[0].operator_args.get("fragments")
                 op = manifest.records[0].operator
-                # REMOVE semantics: the damaged part is GONE from the
-                # anomaly glb -- render its mask from the NORMAL sample
-                # instead ("what should be here but is missing": the
-                # standard missing-region annotation).
-                mask_src = (normal_glb if op == "remove"
-                            else os.path.join(sample_dir, "anomaly.glb"))
-                render_views(mask_src,
+                # RGB always shows the SETTLED anomaly (tipped object,
+                # fallen pieces at rest). Mask source differs:
+                #   fracture -> the anomaly glb itself (fragments exist)
+                #   remove   -> the NORMAL glb (the part is gone; the
+                #               mask marks "what should be here")
+                render_views(os.path.join(sample_dir, "anomaly.glb"),
                              os.path.join(sample_dir, "renders"),
-                             n_views, blender_bin, fragments=frags)
+                             n_views, blender_bin, fragments=frags,
+                             mask_glb=(normal_glb if op == "remove"
+                                       else None))
                 row["rendered"] = True
         except Exception as e:  # noqa: BLE001
             row["rendered"] = False

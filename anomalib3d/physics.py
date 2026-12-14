@@ -289,8 +289,25 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
     stump_stay = [r for r in part_rows if r.get("kind") == "stump"]
     stump_stayed = (all(r["displacement_mm"] < 50.0 for r in stump_stay)
                     if stump_stay else None)
+
+    # ---- BAKE the final simulation pose back into a GLB ----
+    # The pre-settle GLB keeps broken pieces floating in their original
+    # place (the damage is nearly invisible in renders). This exports
+    # every part at its FINAL settled pose: tipped chairs lie down,
+    # freed pieces rest on the floor where they fell.
+    settled_glb = None
+    try:
+        base, _ext = os.path.splitext(glb_path)
+        settled_glb = base + "_settled.glb"
+        _export_settled_glb(model, data, fixed, pieces, com, settled_glb)
+    except Exception as e:  # noqa: BLE001
+        # baking is best-effort: the report (not the glb) drives gates
+        settled_glb = None
+        print(f"  [physics] settled-glb bake skipped: {type(e).__name__}: {e}")
+
     report = {
         "glb": glb_path,
+        "settled_glb": settled_glb,
         "n_bodies": body_count,
         "total_mass_kg": round(total + sum(p["mass"] for p in pieces), 3),
         "settle_seconds": seconds,
@@ -305,6 +322,54 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         "parts": part_rows,
     }
     return report
+
+
+def _export_settled_glb(model, data, fixed, pieces, com, out_path: str):
+    """Write every part back at its FINAL MuJoCo pose (a fresh glb).
+
+    Coordinate chain (mesh was built Y-up by sand3d, physics ran Z-up):
+      world_final = body_xpos + body_xmat @ (mesh_centroid_offset)
+    Per part: the mesh was placed in the MuJoCo body at
+      pos = centroid - body_ref (assembly: CoM; pieces: their centroid)
+    so the final vertex = xmat @ (v_m - ref) + xpos, then Z-up -> Y-up
+    for glTF export.
+    """
+    import trimesh
+
+    y2z = trimesh.transformations.rotation_matrix(np.pi / 2.0, [1, 0, 0])
+    z2y = np.linalg.inv(y2z)
+
+    scene = trimesh.Scene()
+    # assembly body: welded parts move rigidly together.
+    # MuJoCo assembled each part's geom at pos = centroid - com with the
+    # mesh itself in centroid-local coords. load_glb_parts gave us the
+    # mesh in WORLD coords (v_world). Body-frame vertex of the world
+    # point: v_body = v_world - com  (initially xpos == com + DROP, and
+    # xmat == I, so identity holds -- verified numerically).
+    bid = model.body("assembly").id
+    apos = data.xpos[bid].copy()
+    amat = data.xmat[bid].reshape(3, 3).copy()
+    for p in fixed:
+        tm = p["mesh"].copy()
+        if hasattr(tm, "to_mesh"):
+            tm = tm.to_mesh()
+        tm.vertices = (amat @ (tm.vertices - com).T).T + apos
+        scene.add_geometry(tm, node_name=p["name"],
+                           geom_name=p["name"])
+    for p in pieces:
+        pid = model.body(f"free_{p['name']}").id
+        ppos = data.xpos[pid].copy()
+        pmat = data.xmat[pid].reshape(3, 3).copy()
+        c = np.asarray(p["mesh"].centroid)
+        tm = p["mesh"].copy()
+        if hasattr(tm, "to_mesh"):
+            tm = tm.to_mesh()
+        # piece body origin = the piece's centroid (same identity arg)
+        tm.vertices = (pmat @ (tm.vertices - c).T).T + ppos
+        scene.add_geometry(tm, node_name=p["name"],
+                           geom_name=p["name"])
+    scene.apply_transform(z2y)      # back to Y-up for glTF
+    scene.export(out_path)
 
 
 def update_record_with_report(rec, report: dict) -> None:
