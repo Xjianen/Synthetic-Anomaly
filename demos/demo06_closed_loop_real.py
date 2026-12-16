@@ -250,18 +250,34 @@ def run_one(category: str, part: str, severity: str, mode: str,
     )
 
     # dump the iteration log (the closed-loop evidence trail)
+    # v0.4.2: llm_raw_reply/llm_thinking ride along (empty for
+    # MockLLM) so the thinking chain is in ONE file per sample
+    def _log_json(l):
+        d = {"iteration": l.iteration, "call": l.call,
+             "outcome": l.outcome, "accepted": l.accepted,
+             "error": l.error}
+        raw = getattr(l, "llm_raw_reply", "")
+        think = getattr(l, "llm_thinking", "")
+        if raw:
+            d["llm_raw_reply"] = raw
+        if think:
+            d["llm_thinking"] = think
+        return d
+
     with open(os.path.join(sample_dir, "iteration_log.json"), "w",
               encoding="utf-8") as f:
-        json.dump([{"iteration": l.iteration, "call": l.call,
-                    "outcome": l.outcome, "accepted": l.accepted,
-                    "error": l.error} for l in logs],
+        json.dump([_log_json(l) for l in logs],
                   f, ensure_ascii=False, indent=2)
 
     row = {"sample_id": sid, "category": category, "part": part,
            "severity": severity, "mode": mode,
            "iterations": len(logs),
            "kept": manifest is not None,
-           "llm_calls": [l.call.get("operator") for l in logs],
+           # v0.4.2 fix: a failed decide() round has NO operator;
+           # plain None used to crash "->".join(...) downstream
+           # (chair_seat in the v04_vis_v1 run)
+           "llm_calls": [l.call.get("operator") or "(failed)"
+                         for l in logs],
            "seconds": round(time.time() - t0, 1)}
 
     if manifest is None:
@@ -453,6 +469,11 @@ def main():
                          "+ mask) INSIDE the loop and feed the VLM the "
                          "visual evidence each round (with --vision the "
                          "VLM verdict gates acceptance)")
+    ap.add_argument("--show-thinking", action="store_true",
+                    help="let the LLM reason openly (no thinking-disabled "
+                         "hint); saves raw reply + reasoning chain to "
+                         "reply_it<N>.json per round (env override: "
+                         "ANOMALY_LLM_KEEP_THINKING=1)")
     ap.add_argument("--calibration", default="calibration",
                     help="calibration table dir from scan_extent.py "
                          "(default: ./calibration; empty string "
@@ -469,8 +490,11 @@ def main():
     severity = "severe" if args.severe else args.severity
 
     if args.llm == "real":
-        llm = OpenAICompatLLM(base_url=args.base_url, model=args.model)
-        print(f"[demo06] REAL LLM: {args.model} @ {args.base_url}")
+        llm = OpenAICompatLLM(base_url=args.base_url, model=args.model,
+                              keep_thinking=bool(args.show_thinking))
+        print(f"[demo06] REAL LLM: {args.model} @ {args.base_url}"
+              + (" [thinking ENABLED, chain saved to reply_it<N>.json]"
+                 if args.show_thinking else ""))
     else:
         llm = MockLLM()
         print("[demo06] MockLLM (offline, deterministic)")

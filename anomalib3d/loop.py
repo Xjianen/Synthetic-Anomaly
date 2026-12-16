@@ -141,6 +141,12 @@ class IterationLog:
     outcome: dict = field(default_factory=dict)     # physics report summary
     accepted: bool = False
     error: str = ""
+    # v0.4.2: FULL raw model reply + thinking chain, for offline study
+    # of HOW the model reasons (raw_content = exact HTTP reply body's
+    # message.content; llm_thinking = reasoning_content if the backend
+    # separates it). Empty for MockLLM and for pre-0.4.2 runs.
+    llm_raw_reply: str = ""
+    llm_thinking: str = ""
 
 
 class MockLLM:
@@ -260,7 +266,8 @@ class OpenAICompatLLM:
     """
 
     def __init__(self, base_url: Optional[str] = None,
-                 model: Optional[str] = None, api_key: Optional[str] = None):
+                 model: Optional[str] = None, api_key: Optional[str] = None,
+                 keep_thinking: Optional[bool] = None):
         raw = (base_url or os.environ.get("ANOMALY_LLM_BASE_URL", "")
                ).rstrip("/")
         self.model = model or os.environ.get("ANOMALY_LLM_MODEL", "")
@@ -276,6 +283,54 @@ class OpenAICompatLLM:
         if not self.model:
             raise RuntimeError("set ANOMALY_LLM_MODEL "
                                "(e.g. glm-4.6v-106b-awq)")
+        # keep_thinking: let GLM-4.6V reason openly instead of disabling
+        # its thinking. The raw reply + reasoning_content are saved to
+        # reply_it{N}.json so the thinking chain can be studied offline.
+        # env override: ANOMALY_LLM_KEEP_THINKING=1
+        if keep_thinking is None:
+            keep_thinking = os.environ.get(
+                "ANOMALY_LLM_KEEP_THINKING", "").strip() in ("1", "true", "yes")
+        self.keep_thinking = bool(keep_thinking)
+        # per-decide() snapshot of the last raw exchange
+        self.last_reply: Optional[dict] = None
+
+    def _post_chat(self, payload: dict, timeout: int = 180) -> dict:
+        """POST /v1/chat/completions with SHARED 400-repair handling.
+
+        Root-cause note (v0.4.1 server run): the text decide() path
+        worked while BOTH vision paths failed 100% with
+        "HTTP Error 400: Bad Request". The only difference: decide()
+        silently retried without chat_template_kwargs on 400, the
+        vision paths had no retry. That asymmetry -- not payload size
+        (10 imgs x 512px = ~1MB base64, well within limits) -- is the
+        prime suspect, so the repair is centralized here for ALL paths.
+        On any OTHER 400 the response BODY is now embedded in the
+        raised error (previously discarded, which hid the actual
+        server-side reason from every log line).
+        """
+        import urllib.request
+        import urllib.error
+        for attempt in (1, 2):
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {self.api_key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")[:500]
+                # first-attempt 400: retry once WITHOUT the optional
+                # chat_template_kwargs hint -- some backends reject the
+                # field outright (pydantic strict schemas, older vLLM).
+                if attempt == 1 and e.code == 400 \
+                        and "chat_template_kwargs" in payload:
+                    payload.pop("chat_template_kwargs", None)
+                    continue
+                raise RuntimeError(
+                    f"LLM HTTP {e.code}: {body}") from e
+        raise RuntimeError("_post_chat: unreachable")
 
     # label taxonomy -> operator name (the LLM sometimes replies with
     # the right-hand column of the operator table)
@@ -285,7 +340,7 @@ class OpenAICompatLLM:
                    "articulation.overtravel": "overtravel"}
 
     @staticmethod
-    def _extract_json(text: str) -> dict:
+    def _extract_json(text: str, require: str = "operator") -> dict:
         """Pull the LAST balanced {...} block out of a reply that may
         contain thinking text, markdown fences, or trailing prose.
 
@@ -294,6 +349,12 @@ class OpenAICompatLLM:
         A greedy r'\\{.*\\}' fails when prose contains stray braces or
         when thinking itself has brace pairs; a brace-depth scan for the
         LAST complete object is robust to all observed cases.
+
+        require: the key that identifies a VALID decision object --
+        "operator" for decide(), "physically_plausible" for the vision
+        verdicts (a vision reply never has "operator"; before v0.4.2
+        this mismatch made every successful vision HTTP call die in
+        parsing with "no JSON decision object").
         """
         # strip code fences first (```json ... ```)
         text = re.sub(r"```(?:json)?", "", text)
@@ -313,67 +374,70 @@ class OpenAICompatLLM:
                         # must look like a decision object
                         try:
                             obj = json.loads(cand)
-                            if isinstance(obj, dict) and "operator" in obj:
+                            if isinstance(obj, dict) and require in obj:
                                 best = obj
                         except json.JSONDecodeError:
                             pass
                         start = -1
         if best is None:
-            raise ValueError(f"no JSON decision object in reply: {text[:300]}")
+            raise ValueError(f"no JSON object with '{require}' in reply: "
+                             f"{text[:300]}")
         return best
 
     def decide(self, spec: AnomalySpec, report: Optional[dict]) -> dict:
-        import urllib.request
-        import urllib.error
         msgs = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user",
                  "content": json.dumps({
                      "spec": spec.prompt_block(),
                      "previous_report": report,
                  }, ensure_ascii=False)}]
-        # chat_template_kwargs: ask /GLM to keep thinking internal
-        # (harmless if the backend ignores unknown extra fields).
-        # max_tokens 1500: if thinking still leaks into content, 400
-        # would truncate the JSON mid-object (observed in first run)
         payload = {"model": self.model, "messages": msgs,
-                   "temperature": 0.2, "max_tokens": 1500,
-                   "chat_template_kwargs": {"thinking": {"type": "disabled"}}}
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.api_key}"})
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                out = json.load(r)
-        except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="replace")[:500]
-            # some backends reject unknown fields -- retry once without
-            if e.code == 400 and "chat_template_kwargs" in body:
-                payload.pop("chat_template_kwargs", None)
-                req = urllib.request.Request(
-                    f"{self.base_url}/v1/chat/completions",
-                    data=json.dumps(payload).encode(),
-                    headers={"Content-Type": "application/json",
-                             "Authorization": f"Bearer {self.api_key}"})
-                with urllib.request.urlopen(req, timeout=180) as r:
-                    out = json.load(r)
-            else:
-                raise RuntimeError(f"LLM HTTP {e.code}: {body}") from e
-        except urllib.error.URLError as e:
-            raise RuntimeError(
-                f"cannot reach LLM at {self.base_url}: {e.reason} "
-                f"-- is  serving with --host 0.0.0.0?") from e
-        msg = (out.get("choices") or [{}])[0].get("message", {})
-        #  reasoning models: thinking goes to "reasoning_content";
-        # if the backend put it there, content is already clean JSON
-        text = msg.get("content") or ""
-        if not text.strip():
-            rc = msg.get("reasoning_content") or ""
-            raise ValueError(f"LLM replied empty content "
-                             f"(reasoning_content len={len(rc)}); "
-                             f"reply with the JSON decision object only")
-        call = self._extract_json(text)
+                   "temperature": 0.2, "max_tokens": 1500}
+        if not self.keep_thinking:
+            # chat_template_kwargs: ask GLM to keep thinking internal
+            # (harmless if the backend ignores unknown extra fields;
+            # _post_chat strips it and retries if it is REJECTED).
+            # With keep_thinking=True we omit it entirely and let the
+            # model reason openly; the thinking chain is saved to
+            # reply_it{N}.json for offline study.
+            payload["chat_template_kwargs"] = {"thinking": {"type": "disabled"}}
+        # max_tokens 1500: if thinking still leaks into content, the
+        # JSON can get truncated mid-object (observed: chair it1 in
+        # the v04_vis_v1 run). The finish_reason=="length" retry below
+        # re-asks once with a bigger budget before giving up.
+        self.last_reply = None
+        out = self._post_chat(payload)
+        msg = (out.get("choices") or [{}])[0]
+        finish = msg.get("finish_reason", "")
+        m = msg.get("message", {})
+        text = m.get("content") or ""
+        rc = m.get("reasoning_content") or ""
+        # truncated mid-JSON (finish_reason=="length"), or BOTH content
+        # and thinking empty? one retry with a 4096-token budget.
+        if str(finish) == "length" or not (text.strip() or rc.strip()):
+            payload2 = dict(payload, max_tokens=4096)
+            out = self._post_chat(payload2)
+            msg = (out.get("choices") or [{}])[0]
+            finish = msg.get("finish_reason", str(finish))
+            m = msg.get("message", {})
+            text = m.get("content") or ""
+            rc = m.get("reasoning_content") or ""
+        # reasoning models: thinking goes to "reasoning_content"; when
+        # content is empty, the decision JSON may live at the END of
+        # the thinking chain (observed with thinking ENABLED).
+        self.last_reply = {
+            "keep_thinking": self.keep_thinking,
+            "finish_reason": str(finish),
+            "raw_content": text,
+            "reasoning_content": rc,
+        }
+        source = text if text.strip() else rc
+        if not source.strip():
+            raise ValueError("LLM replied empty content AND empty "
+                             "reasoning_content; reply with the JSON "
+                             "decision object only")
+        call = self._extract_json(source)
+        self.last_reply["parsed_call"] = call
         # normalize operator aliases + common param aliases
         op = call.get("operator")
         call["operator"] = self._OP_ALIASES.get(op, op)
@@ -424,52 +488,71 @@ hard fail."""
         masks -> one verdict. Soft-fail on infrastructure errors (a
         network hiccup must not kill a physically good sample); a REAL
         false verdict (implausible/invisible) is a hard loop signal.
+
+        v0.4.2: on HTTP 400 this now (a) retries without
+        chat_template_kwargs (shared _post_chat repair -- the v04_vis_v1
+        run showed 11/11 vision calls failing with 400 while text
+        decide() calls all succeeded through the same repair) and
+        (b) falls back to a HERO-ONLY pair, so a server-side image
+        count/size limit cannot blind the loop entirely. Error reasons
+        carry the server's response body for diagnosis.
         """
         import base64
-        import urllib.request
-        import urllib.error
         try:
-            content = []
-            for p in rgb_paths[:6]:
-                with open(p, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode()
-                ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
-                content.append({"type": "image_url",
-                                "image_url": {"url":
-                                              f"data:image/{ext};base64,{b64}"}})
-            for p in mask_paths[:6]:
-                with open(p, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode()
-                ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
-                content.append({"type": "image_url",
-                                "image_url": {"url":
-                                              f"data:image/{ext};base64,{b64}"}})
-            if not content:
+            if not rgb_paths:
                 raise ValueError("no render images to review")
-            content.append({"type": "text",
-                            "text": json.dumps({"context": spec_block},
-                                               ensure_ascii=False)
-                            + "\n\n" + self.VISION_PROMPT})
-            msgs = [{"role": "user", "content": content}]
-            payload = {"model": self.model, "messages": msgs,
-                       "temperature": 0.2, "max_tokens": 800,
-                       "chat_template_kwargs":
-                           {"thinking": {"type": "disabled"}}}
-            req = urllib.request.Request(
-                f"{self.base_url}/v1/chat/completions",
-                data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {self.api_key}"})
-            with urllib.request.urlopen(req, timeout=180) as r:
-                out = json.load(r)
-            text = (out.get("choices") or [{}])[0].get(
-                "message", {}).get("content") or ""
-            obj = self._extract_json(text)
-            return {"physically_plausible": bool(obj.get(
-                        "physically_plausible", True)),
-                    "anomaly_visible": bool(obj.get("anomaly_visible", True)),
-                    "mask_matches_defect": obj.get("mask_matches_defect"),
-                    "reason": str(obj.get("reason", ""))}
+
+            def _content(rgb, masks):
+                c = []
+                for p in rgb:
+                    with open(p, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
+                    c.append({"type": "image_url",
+                              "image_url": {"url":
+                                            f"data:image/{ext};base64,{b64}"}})
+                for p in masks:
+                    with open(p, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
+                    c.append({"type": "image_url",
+                              "image_url": {"url":
+                                            f"data:image/{ext};base64,{b64}"}})
+                c.append({"type": "text",
+                          "text": json.dumps({"context": spec_block},
+                                             ensure_ascii=False)
+                          + "\n\n" + self.VISION_PROMPT})
+                return c
+
+            # two-tier: full set first, hero-only fallback on failure
+            tiers = [(rgb_paths[:6], mask_paths[:6])]
+            if len(rgb_paths) > 1:
+                tiers.append((rgb_paths[:1], mask_paths[:1]))
+            last_err = None
+            for rgb, masks in tiers:
+                payload = {"model": self.model,
+                           "messages": [{"role": "user",
+                                         "content": _content(rgb, masks)}],
+                           "temperature": 0.2, "max_tokens": 800}
+                if not self.keep_thinking:
+                    payload["chat_template_kwargs"] = {
+                        "thinking": {"type": "disabled"}}
+                try:
+                    out = self._post_chat(payload)
+                    text = (out.get("choices") or [{}])[0].get(
+                        "message", {}).get("content") or ""
+                    obj = self._extract_json(text,
+                                             require="physically_plausible")
+                    return {"physically_plausible": bool(obj.get(
+                                "physically_plausible", True)),
+                            "anomaly_visible": bool(
+                                obj.get("anomaly_visible", True)),
+                            "mask_matches_defect": obj.get(
+                                "mask_matches_defect"),
+                            "reason": str(obj.get("reason", ""))}
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+            raise last_err
         except Exception as e:  # noqa: BLE001
             return {"physically_plausible": True, "anomaly_visible": True,
                     "mask_matches_defect": None,
@@ -480,10 +563,9 @@ hard fail."""
         """Vision recheck of the settled render (GLM-4.6V is
         multimodal). Returns {"physically_plausible", "anomaly_visible",
         "reason"}; on ANY error returns plausible=True, visible=True
-        (soft gate -- network/model hiccups must not kill good samples)."""
+        (soft gate -- network/model hiccups must not kill good samples).
+        v0.4.2: routed through _post_chat (shared 400 repair)."""
         import base64
-        import urllib.request
-        import urllib.error
         try:
             with open(image_path, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
@@ -497,19 +579,14 @@ hard fail."""
                                     ensure_ascii=False) + "\n\n"
                         + self.VISION_PROMPT}]}]
             payload = {"model": self.model, "messages": msgs,
-                       "temperature": 0.2, "max_tokens": 800,
-                       "chat_template_kwargs":
-                           {"thinking": {"type": "disabled"}}}
-            req = urllib.request.Request(
-                f"{self.base_url}/v1/chat/completions",
-                data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {self.api_key}"})
-            with urllib.request.urlopen(req, timeout=180) as r:
-                out = json.load(r)
+                       "temperature": 0.2, "max_tokens": 800}
+            if not self.keep_thinking:
+                payload["chat_template_kwargs"] = {
+                    "thinking": {"type": "disabled"}}
+            out = self._post_chat(payload)
             text = (out.get("choices") or [{}])[0].get(
                 "message", {}).get("content") or ""
-            obj = self._extract_json(text)
+            obj = self._extract_json(text, require="physically_plausible")
             return {"physically_plausible": bool(obj.get(
                         "physically_plausible", True)),
                     "anomaly_visible": bool(obj.get("anomaly_visible", True)),
@@ -953,8 +1030,19 @@ def generate_anomaly(
             call = llm.decide(spec, llm_report)
             parse_retries_left = 1            # a good call resets the budget
         except Exception as e:  # noqa: BLE001
+            # v0.4.2: even a FAILED decide keeps its raw exchange for
+            # offline study (truncated thinking, malformed JSON, HTTP
+            # error body) -> reply_it{N}.json; the PROMPT of the failed
+            # round is dumped too (what did the model SEE when it
+            # misanswered? -- --debug-prompt gates only success rounds)
+            _dump_reply(workdir, it, getattr(llm, "last_reply", None),
+                        error=str(e)[:400])
+            if debug_prompt:
+                _dump_prompt(workdir, it, spec, llm_report, {})
             logs.append(IterationLog(iteration=it, call={},
-                                     error=f"LLM call failed: {e}"))
+                                     error=f"LLM call failed: {e}",
+                                     llm_raw_reply=_raw_of(llm),
+                                     llm_thinking=_think_of(llm)))
             if parse_retries_left > 0:
                 # malformed reply (thinking leak / bad JSON): tell the
                 # model what went wrong and let it try again -- real
@@ -967,7 +1055,11 @@ def generate_anomaly(
                     f"decision object, first character '{{'")
                 continue
             break                            # budget spent, give up
-        log = IterationLog(iteration=it, call=call)
+        log = IterationLog(iteration=it, call=call,
+                           llm_raw_reply=_raw_of(llm),
+                           llm_thinking=_think_of(llm))
+        # v0.4.2: persist the FULL raw reply + thinking chain
+        _dump_reply(workdir, it, getattr(llm, "last_reply", None))
 
         if debug_prompt:
             _dump_prompt(workdir, it, spec, llm_report, call)
@@ -1338,6 +1430,37 @@ def _dump_prompt(workdir, it, spec, llm_report, call):
                        "user": {"spec": spec.prompt_block(),
                                 "previous_report": llm_report},
                        "reply": call}, f, ensure_ascii=False, indent=2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _raw_of(llm) -> str:
+    """Snapshot hook: raw message.content of the last decide() call.
+    MockLLM (and pre-0.4.2 helpers) have no last_reply -> empty."""
+    r = getattr(llm, "last_reply", None)
+    return str((r or {}).get("raw_content") or "")
+
+
+def _think_of(llm) -> str:
+    """Snapshot hook: reasoning_content of the last decide() call."""
+    r = getattr(llm, "last_reply", None)
+    return str((r or {}).get("reasoning_content") or "")
+
+
+def _dump_reply(workdir, it, last_reply, error: str = ""):
+    """v0.4.2: ALWAYS persist the model's raw reply + thinking chain to
+    reply_it{N}.json (not gated by --debug-prompt -- the user study of
+    HOW the model thinks and repairs is first-class evidence). Also the
+    failure path dumps whatever we have plus the error text."""
+    try:
+        path = os.path.join(workdir, f"reply_it{it}.json")
+        payload = dict(last_reply or {})
+        if error:
+            payload["error"] = error
+        if not payload:
+            return                      # MockLLM / nothing to record
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
     except Exception:  # noqa: BLE001
         pass
 
