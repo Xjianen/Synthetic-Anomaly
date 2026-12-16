@@ -99,11 +99,47 @@ def run_physics_factory(sample_dir: str):
     return _run
 
 
+def _calibration_hint(calibration_dir, category, part):
+    """Feasible extents from the scan table -> a one-line prompt hint.
+
+    Cuts LLM iterations by telling it, up front, which extents the
+    calibration scan already proved gate-passing for this part.
+    Returns "" when no table exists (first run on a new part).
+    """
+    if not calibration_dir:
+        return ""
+    path = os.path.join(calibration_dir,
+                         f"{category}__{part}.json")
+    if not os.path.exists(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cal = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return ""
+    rows = cal.get("rows") or []
+    bands = {}
+    for sev in ("mild", "moderate", "severe"):
+        ok = [r.get("extent") for r in rows
+              if "error" not in r
+              and isinstance(r.get("extent"), (int, float))
+              and all(v for v in (r.get("gates_by_severity", {})
+                                  .get(sev) or {}).values())]
+        if ok:
+            bands[sev] = sorted(set(ok))
+    if not bands:
+        return ""
+    pretty = "; ".join(f"{s}: {b}" for s, b in bands.items())
+    return (f" CALIBRATED feasible extents for this exact part "
+            f"(scan-verified, prefer these): {pretty}.")
+
+
 def run_one(category: str, part: str, severity: str, mode: str,
             llm, out_root: str, render: bool, n_views: int,
             blender_bin: str, sample_id: str = "",
             vision: bool = False, allow_code_edit: bool = False,
             allow_downgrade: bool = False, debug_prompt: bool = False,
+            calibration_dir: str = "",
             ) -> dict:
     """One closed-loop run. Returns a summary dict.
 
@@ -121,7 +157,8 @@ def run_one(category: str, part: str, severity: str, mode: str,
                                 vision=vision,
                                 allow_code_edit=allow_code_edit,
                                 allow_downgrade=allow_downgrade,
-                                debug_prompt=debug_prompt))
+                                debug_prompt=debug_prompt,
+                                calibration_dir=calibration_dir))
         return rows          # a family of three runs (main flattens)
 
     parts = zoo.part_names(category)
@@ -152,7 +189,8 @@ def run_one(category: str, part: str, severity: str, mode: str,
         part=part, mode=mode, severity=severity,
         parts=parts,
         category=category,          # v0.4: sandbox ctx + repair hints
-        notes=FRAC_GUIDE,
+        notes=FRAC_GUIDE + _calibration_hint(calibration_dir,
+                                              category, part),
     )
 
     manifest, logs = generate_anomaly(
@@ -166,6 +204,7 @@ def run_one(category: str, part: str, severity: str, mode: str,
         allow_code_edit=allow_code_edit,
         allow_downgrade=allow_downgrade,
         debug_prompt=debug_prompt,
+        calibration_dir=calibration_dir or None,
     )
 
     # dump the iteration log (the closed-loop evidence trail)
@@ -367,6 +406,10 @@ def main():
     ap.add_argument("--debug-prompt", action="store_true",
                     help="dump each round's system/user message to "
                          "prompt_it<N>.json (R1)")
+    ap.add_argument("--calibration", default="calibration",
+                    help="calibration table dir from scan_extent.py "
+                         "(default: ./calibration; empty string "
+                         "disables the bridge)")
     ap.add_argument("--views", type=int, default=4)
     ap.add_argument("--blender", default="blender")
     ap.add_argument("--out", default="output/m3_loop")
@@ -388,6 +431,14 @@ def main():
         print("[demo06] code-edit sandbox ENABLED (--allow-code-edit)")
     if args.allow_downgrade:
         print("[demo06] severity downgrade-keep ENABLED")
+    if args.calibration and os.path.isdir(args.calibration):
+        n = len([f for f in os.listdir(args.calibration)
+                 if f.endswith(".json") and f != "index.json"])
+        print(f"[demo06] calibration bridge ON: {n} tables in "
+              f"{args.calibration}/")
+    else:
+        print("[demo06] calibration bridge OFF "
+              "(no tables; run scripts/scan_extent.py first)")
 
     # default demo jobs: one interesting part per category
     demo_part = {"chair": "left_back_leg", "table": "tabletop",
@@ -432,7 +483,8 @@ def main():
                           args.blender, vision=args.vision,
                           allow_code_edit=args.allow_code_edit,
                           allow_downgrade=args.allow_downgrade,
-                          debug_prompt=args.debug_prompt)
+                          debug_prompt=args.debug_prompt,
+                          calibration_dir=args.calibration)
             if isinstance(out, list):
                 # severity=auto family: one row per sub-run
                 rows.extend(out)
