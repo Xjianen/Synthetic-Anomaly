@@ -242,6 +242,14 @@ class MockLLM:
         return {"physically_plausible": True, "anomaly_visible": True,
                 "reason": "mock vision: auto-pass"}
 
+    def review_images(self, rgb_paths: list, mask_paths: list,
+                      spec_block: dict) -> dict:
+        # multi-view stub: same auto-pass, notes how many views it got
+        return {"physically_plausible": True, "anomaly_visible": True,
+                "mask_matches_defect": None,
+                "reason": f"mock vision: auto-pass "
+                          f"({len(rgb_paths)} rgb + {len(mask_paths)} masks)"}
+
 
 class OpenAICompatLLM:
     """/-compatible client (OpenAI schema).
@@ -384,20 +392,89 @@ class OpenAICompatLLM:
         return call
 
     # ------------------------------------------------ visual review
-    VISION_PROMPT = """You are auditing a rendered image of a procedurally
-generated 3D furniture anomaly sample. The image shows the object AFTER a
-physics simulation settled it. Answer with ONE JSON object and nothing else:
+    VISION_PROMPT = """You are auditing a SET of multi-view renders of a
+procedurally generated 3D furniture anomaly sample. The images show the
+object AFTER a physics simulation settled it, from several azimuths plus
+a hero 3/4 view. A PAIRED white-on-black MASK image marks the intended
+anomaly region (the damaged part's fragments) for each view.
+
+Answer with ONE JSON object and nothing else:
 {"physically_plausible": <true|false>,
  "anomaly_visible": <true|false>,
+ "mask_matches_defect": <true|null>,
  "reason": "<one short sentence>"}
 
 physically_plausible = false if you see any of:
   - a part floating / hanging in mid-air (not resting on or attached to
     anything below it),
+  - a slender part standing on an impossibly small base (an unstable
+    column balanced on its cut end),
   - parts interpenetrating in an impossible way,
   - the object standing in a way that could not balance under gravity.
-anomaly_visible = false if the damage is not visible at all in this view.
-Be strict: an obviously floating slab is a hard fail."""
+anomaly_visible = false if the damage is not visible in ANY view.
+mask_matches_defect: true if the white mask region actually covers the
+visually damaged area (null if you cannot tell).
+Be strict: an obviously floating or precariously balanced part is a
+hard fail."""
+
+    def review_images(self, rgb_paths: list, mask_paths: list,
+                      spec_block: dict) -> dict:
+        """PER-ITERATION visual review for the closed loop (in-loop
+        evidence, fed back with the gates). Multi-view RGB + paired
+        masks -> one verdict. Soft-fail on infrastructure errors (a
+        network hiccup must not kill a physically good sample); a REAL
+        false verdict (implausible/invisible) is a hard loop signal.
+        """
+        import base64
+        import urllib.request
+        import urllib.error
+        try:
+            content = []
+            for p in rgb_paths[:6]:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
+                content.append({"type": "image_url",
+                                "image_url": {"url":
+                                              f"data:image/{ext};base64,{b64}"}})
+            for p in mask_paths[:6]:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                ext = os.path.splitext(p)[1].lower().lstrip(".") or "png"
+                content.append({"type": "image_url",
+                                "image_url": {"url":
+                                              f"data:image/{ext};base64,{b64}"}})
+            if not content:
+                raise ValueError("no render images to review")
+            content.append({"type": "text",
+                            "text": json.dumps({"context": spec_block},
+                                               ensure_ascii=False)
+                            + "\n\n" + self.VISION_PROMPT})
+            msgs = [{"role": "user", "content": content}]
+            payload = {"model": self.model, "messages": msgs,
+                       "temperature": 0.2, "max_tokens": 800,
+                       "chat_template_kwargs":
+                           {"thinking": {"type": "disabled"}}}
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {self.api_key}"})
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.load(r)
+            text = (out.get("choices") or [{}])[0].get(
+                "message", {}).get("content") or ""
+            obj = self._extract_json(text)
+            return {"physically_plausible": bool(obj.get(
+                        "physically_plausible", True)),
+                    "anomaly_visible": bool(obj.get("anomaly_visible", True)),
+                    "mask_matches_defect": obj.get("mask_matches_defect"),
+                    "reason": str(obj.get("reason", ""))}
+        except Exception as e:  # noqa: BLE001
+            return {"physically_plausible": True, "anomaly_visible": True,
+                    "mask_matches_defect": None,
+                    "reason": f"vision recheck unavailable: "
+                              f"{type(e).__name__}: {e}"}
 
     def review_image(self, image_path: str, spec_block: dict) -> dict:
         """Vision recheck of the settled render (GLM-4.6V is
@@ -508,14 +585,20 @@ def evaluate_gates(report: dict, spec: AnomalySpec,
     fell_channel = any(v > 20.0 for v in piece_fell)
     orphan_moved = False
     by_name = {p.get("name", ""): p for p in report.get("parts", [])}
+    unstable_names = set(report.get("unstable_freestanding") or [])
     for nm in (report.get("orphan_parts") or []):
         row = by_name.get(nm)
-        if row and row.get("displacement_mm", 0.0) > 20.0:
+        if row and row.get("displacement_mm", 0.0) > 20.0 \
+                and nm not in unstable_names:
             orphan_moved = True
     # channel (c): readable material loss (plan_cut measured it)
     ratio = report.get("damage_area_ratio")
     has_ratio = isinstance(ratio, (int, float))
     material_loss = has_ratio and float(ratio) >= 0.02
+    # (b) refinement: an orphaned part that merely slid >20mm counts;
+    # an UNSTABLE freestanding orphan (nudge probe: topples) does NOT
+    # count as a consequence -- it is the artifact G4 rejects.
+    unstable_set = set(report.get("unstable_freestanding") or [])
     consequence = fell_channel or orphan_moved or material_loss
     # which channel carried the consequence (for the summary/manifest)
     if fell_channel:
@@ -545,10 +628,13 @@ def evaluate_gates(report: dict, spec: AnomalySpec,
                    default=0.0)
     gates["G3_no_artifact"] = max_disp < 3000.0 and converged
 
-    # ---- G4: nothing hangs isolated in mid-air ----
+    # ---- G4: nothing hangs isolated in mid-air; unstable standing is
+    # also rejected (2026-12-16: an orphaned slender leg balancing on
+    # its cut face is an unstable equilibrium the sim froze in -- the
+    # nudge probe in physics.settle proves it topples under a 0.06 m/s
+    # tap, so it could never realistically stand).
     # ANY real contact counts as connected (side-panel attachment is a
     # legal connection: a wardrobe door hangs on the cabinet side).
-    # What fails: a part with NO contact at all, hovering in the air.
     TOL = 10.0          # mm: "resting" means bottom within 10mm of support
     floaters = []
     for p in parts:
@@ -560,6 +646,10 @@ def evaluate_gates(report: dict, spec: AnomalySpec,
         has_contact = bool(touches)
         if bz > TOL and not has_contact:
             floaters.append(f"{nm}(bottom={bz:.0f}mm,contact={touches})")
+    unstable = report.get("unstable_freestanding") or []
+    if unstable:
+        floaters.extend(f"{nm}(unstable_freestanding: topples under "
+                        f"a 0.06 m/s nudge)" for nm in unstable)
     gates["G4_no_floating"] = not floaters
     gates["_floaters"] = floaters
 
@@ -789,6 +879,8 @@ def generate_anomaly(
     allow_downgrade: bool = False,
     debug_prompt: bool = False,
     calibration_dir: Optional[str] = None,
+    render_factory=None,
+    llm_review: bool = False,
 ) -> tuple:
     """Run the closed loop. Returns (SampleManifest|None, [IterationLog]).
 
@@ -804,6 +896,17 @@ def generate_anomaly(
                          (default OFF; never silently re-labels)
       debug_prompt     : dump each round's system/user messages to
                          workdir/prompt_it{N}.json (R1)
+      render_factory   : callable(glb, iter_dir) -> (rgb_paths,
+                         mask_paths); when given, EVERY settled
+                         iteration is rendered (multi-view RGB + mask)
+                         before the gates run (2026-12-16 user rule:
+                         feed the VLM the visual evidence up front,
+                         do not save rendering for the end)
+      llm_review       : with render_factory + a VLM llm, the per-
+                         iteration review verdict joins the report as
+                         _vision{} and a FAIL feeds _last_error back
+                         to the next round (soft-fail: infra errors
+                         never kill a gate-passing sample)
     """
     os.makedirs(workdir, exist_ok=True)
     llm = llm or MockLLM()
@@ -1064,12 +1167,59 @@ def generate_anomaly(
             report["_last_error"] = log.error
             continue
 
+        # ---- in-loop visual evidence (2026-12-16): render THIS
+        # iteration's settled state (multi-view RGB + mask) and let
+        # the VLM look BEFORE deciding gates, so visual clues are not
+        # wasted on the final pass only.
+        iter_dir = os.path.join(workdir, f"it{it}_views")
+        vision_verdict = None
+        if render_factory is not None and isinstance(report, dict):
+            render_src = report.get("settled_glb") or glb
+            try:
+                rgb_paths, mask_paths = render_factory(render_src,
+                                                       iter_dir)
+                report["_view_images"] = rgb_paths
+                report["_mask_images"] = mask_paths
+            except Exception as e:  # noqa: BLE001
+                report["_render_error"] = f"{type(e).__name__}: {e}"
+            if llm_review and rgb_paths and                     hasattr(llm, "review_images") and                     report.get("_render_error") is None:
+                try:
+                    vision_verdict = llm.review_images(
+                        rgb_paths, mask_paths, {
+                            "category": getattr(spec, "category", ""),
+                            "part": part, "operator": op,
+                            "severity": spec.severity,
+                            "design": design,
+                            "gates_preview": {
+                                k: v for k, v in
+                                evaluate_gates(report, spec, design)
+                                .items() if not k.startswith("_")},
+                        })
+                    report["_vision"] = vision_verdict
+                except Exception as e:  # noqa: BLE001
+                    report["_vision"] = {"error": f"{type(e).__name__}: "
+                                                f"{e}"}
         last_design = design
         gates = evaluate_gates(report, spec, design)
         # keep the FULL report (parts list, piece_fell_mm, stump_stayed):
         # the manifest fragments and demo06's physics.json read from it
         log.outcome = {"report": report, "gates": gates}
         log.accepted = bool(gates["_all_pass"])
+        # VLM hard verdict on a gate-PASSING iteration: physically
+        # implausible / invisible -> not accepted, vision feeds back
+        if log.accepted and vision_verdict is not None:
+            ok_v = (vision_verdict.get("physically_plausible", True)
+                    and vision_verdict.get("anomaly_visible", True))
+            if not ok_v:
+                log.accepted = False
+                log.outcome["vision_reject"] = vision_verdict
+                report = dict(report)
+                report["_last_error"] = (
+                    "VLM visual review rejected this iteration: "
+                    f"{vision_verdict.get('reason', '')[:200]}; the "
+                    "settled multi-view renders look physically "
+                    "implausible or the defect is not visible -- "
+                    "adjust shape/anchor/extent for visibility")
 
         # ---- R5 downgrade-keep (opt-in, default OFF) ----
         # G6-only failure + every other gate green + measured ratio

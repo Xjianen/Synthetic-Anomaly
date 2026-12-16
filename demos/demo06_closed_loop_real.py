@@ -28,6 +28,7 @@ Usage (server):
         --render --samples 8
 """
 import argparse
+import glob
 import json
 import os
 import sys
@@ -90,6 +91,39 @@ def build_variant(category: str):
     return _build
 
 
+def render_factory_for(sample_id: str, blender_bin: str,
+                       n_views: int, category: str):
+    """In-loop per-iteration renderer (2026-12-16 user rule): every
+    settled iteration is rendered multi-view + mask BEFORE the gates
+    and the VLM decision -- visual evidence joins the loop, not the
+    post-mortem. Returns None when Blender is unavailable (physics-
+    only mode, honest degradation)."""
+    from samples.render_views import (render_views as _rv,
+                                      blender_available)
+    if not blender_available(blender_bin):
+        print("  [loop-render] blender unavailable -> "
+              "physics-only iteration evidence")
+        return None
+
+    def _render(glb, iter_dir):
+        frags = None
+        try:
+            import trimesh
+            scene = trimesh.load(glb, force="scene")
+            names = [str(g) for g in scene.graph.nodes_geometry]
+            fam = [n for n in names if "__f" in n or n.endswith(
+                ("_stump", "_piece"))]
+            frags = fam or None
+        except Exception:  # noqa: BLE001
+            pass
+        rgb = _rv(glb, iter_dir, n_views, blender_bin, fragments=frags)
+        masks = sorted(glob.glob(os.path.join(iter_dir, "masks",
+                                              "*.png")))
+        return rgb, masks
+
+    return _render
+
+
 def run_physics_factory(sample_dir: str):
     def _run(glb, tag):
         # unique mesh dir per iteration (OBJ-leak rule)
@@ -140,6 +174,7 @@ def run_one(category: str, part: str, severity: str, mode: str,
             vision: bool = False, allow_code_edit: bool = False,
             allow_downgrade: bool = False, debug_prompt: bool = False,
             calibration_dir: str = "",
+            loop_render: bool = False, blender: str = "blender",
             ) -> dict:
     """One closed-loop run. Returns a summary dict.
 
@@ -158,7 +193,9 @@ def run_one(category: str, part: str, severity: str, mode: str,
                                 allow_code_edit=allow_code_edit,
                                 allow_downgrade=allow_downgrade,
                                 debug_prompt=debug_prompt,
-                                calibration_dir=calibration_dir))
+                                calibration_dir=calibration_dir,
+                                loop_render=loop_render,
+                                blender=blender))
         return rows          # a family of three runs (main flattens)
 
     parts = zoo.part_names(category)
@@ -205,6 +242,11 @@ def run_one(category: str, part: str, severity: str, mode: str,
         allow_downgrade=allow_downgrade,
         debug_prompt=debug_prompt,
         calibration_dir=calibration_dir or None,
+        render_factory=(render_factory_for(sid, blender, n_views,
+                                           category)
+                        if (loop_render and render) else None),
+        llm_review=bool(loop_render and vision and llm is not None
+                        and hasattr(llm, "review_images")),
     )
 
     # dump the iteration log (the closed-loop evidence trail)
@@ -406,6 +448,11 @@ def main():
     ap.add_argument("--debug-prompt", action="store_true",
                     help="dump each round's system/user message to "
                          "prompt_it<N>.json (R1)")
+    ap.add_argument("--loop-render", action="store_true",
+                    help="render every settled iteration (multi-view RGB "
+                         "+ mask) INSIDE the loop and feed the VLM the "
+                         "visual evidence each round (with --vision the "
+                         "VLM verdict gates acceptance)")
     ap.add_argument("--calibration", default="calibration",
                     help="calibration table dir from scan_extent.py "
                          "(default: ./calibration; empty string "
@@ -427,6 +474,9 @@ def main():
     else:
         llm = MockLLM()
         print("[demo06] MockLLM (offline, deterministic)")
+    if args.loop_render:
+        print("[demo06] IN-LOOP per-iteration rendering ENABLED "
+              "(multi-view + mask fed to the VLM every round)")
     if args.allow_code_edit:
         print("[demo06] code-edit sandbox ENABLED (--allow-code-edit)")
     if args.allow_downgrade:
@@ -484,7 +534,9 @@ def main():
                           allow_code_edit=args.allow_code_edit,
                           allow_downgrade=args.allow_downgrade,
                           debug_prompt=args.debug_prompt,
-                          calibration_dir=args.calibration)
+                          calibration_dir=args.calibration,
+                          loop_render=args.loop_render,
+                          blender=args.blender)
             if isinstance(out, list):
                 # severity=auto family: one row per sub-run
                 rows.extend(out)

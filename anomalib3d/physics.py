@@ -412,12 +412,26 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         print(f"  [physics] settled-glb bake skipped: {type(e).__name__}: {e}")
 
     orphans = [r["name"] for r in part_rows if r.get("kind") == "orphan"]
+    # ---- freestanding stability probe (2026-12-16 user feedback) ----
+    # A slender FREE body still standing upright after the settle can
+    # be an unstable equilibrium the sim froze in (a broken-off leg
+    # balancing on its cut face). Physics decides, not the eye: give
+    # every such body a tiny nudge (0.06 m/s lateral + slow spin) and
+    # re-simulate 1.0s; if it topples (tilt > 45 deg), it could never
+    # realistically stand -> reported as unstable_freestanding, G4
+    # rejects the sample.
+    unstable = _perturb_freestanding(model, data, body_meta,
+                                     parts_by_name, timestep)
+    for row in part_rows:
+        if row["name"] in unstable:
+            row["freestanding_unstable"] = True
     report = {
         "glb": glb_path,
         "settled_glb": settled_glb,
         "n_bodies": body_count,
         "n_welded_components": len(body_specs),
         "orphan_parts": orphans,
+        "unstable_freestanding": sorted(unstable),
         "total_mass_kg": round(total_mass, 3),
         "settle_seconds": seconds,
         "final_kinetic_energy_j": round(ke, 6),
@@ -431,6 +445,59 @@ def settle(glb_path: str, mesh_dir: str, timestep=TIMESTEP,
         "parts": part_rows,
     }
     return report
+
+
+def _perturb_freestanding(model, data, body_meta, parts_by_name,
+                          timestep, max_wobble_seconds: float = 1.0):
+    """Nudge every slender upright FREE rigid body; return the part
+    names that topple (physically unstable freestanding).
+
+    Slender = height / max(base footprint) >= 3.0 (a 430mm leg on a
+    40mm base scores 10.75; a flat board shard scores ~0.1 and is
+    skipped). Upright = tilt < 20 deg after the main settle. The nudge
+    is deterministic (fixed impulses, no RNG): vx=vy=0.06 m/s along
+    +x/+y plus 0.1 rad/s yaw -- enough to break balance, too small to
+    knock over anything genuinely stable (a wide shard does not care).
+    """
+    try:
+        import mujoco
+    except ImportError:
+        return set()
+    unstable = set()
+    for meta in body_meta:
+        if not meta.get("is_free"):
+            continue
+        bid = model.body(meta["body"]).id
+        R = np.array(data.xmat[bid]).reshape(3, 3)
+        tilt = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
+        if tilt > 20.0:
+            continue                       # already toppled: honest
+        # slenderness from the pre-settle meshes (rest pose geometry)
+        zs, xs, ys = [], [], []
+        for nm in meta["parts"]:
+            ext = parts_by_name[nm]["mesh"].extents
+            xs.append(float(ext[0])); ys.append(float(ext[1]))
+            zs.append(float(ext[2]))
+        h = max(zs) if zs else 0.0
+        base = max(max(xs, default=0.0), max(ys, default=0.0))
+        if base <= 1e-6 or h / base < 3.0:
+            continue                       # stocky / flat: stable
+        # re-simulate from the settled state with a tiny impulse
+        nd = mujoco.MjData(model)
+        nd.qpos[:] = data.qpos[:]
+        nd.qvel[:] = 0.0
+        adr = model.body_dofadr[bid]
+        nd.qvel[adr + 0] = 0.06            # lateral x
+        nd.qvel[adr + 1] = 0.06            # lateral y
+        nd.qvel[adr + 5] = 0.10            # slow yaw spin
+        mujoco.mj_forward(model, nd)
+        for _ in range(int(max_wobble_seconds / timestep)):
+            mujoco.mj_step(model, nd)
+        R2 = np.array(nd.xmat[bid]).reshape(3, 3)
+        tilt2 = float(np.degrees(np.arccos(np.clip(R2[2, 2], -1, 1))))
+        if tilt2 > 45.0:
+            unstable.update(meta["parts"])
+    return unstable
 
 
 def _settled_support_map(settled_glb: str) -> dict:
