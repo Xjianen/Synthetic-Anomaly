@@ -88,15 +88,17 @@ try:
 except ValueError:
     print("  [OK ] no-json reply raises ValueError")
 
-# mock path still sane
+# mock path still sane (v0.4: cut-first protocol with design blocks)
 mock = MockLLM()
 spec = AnomalySpec(part="door_left", severity="severe",
                    parts=("body_left", "door_left"))
 c1 = mock.decide(spec, None)
-c2 = mock.decide(spec, {"tipped": False, "piece_fell_mm": [0.0]})
-assert c1["operator"] == "remove" and c1["part"] == "door_left"
-assert c2["operator"] == "fracture" and c2["part"] == "door_left"
-print("  [OK ] MockLLM respects spec.part + escalates on severe")
+c2 = mock.decide(spec, {"_gates": {"failed_axis":
+                                   ["size_choice.extent"]}})
+assert c1["operator"] == "cut" and c1["part"] == "door_left", c1
+assert "design" in c1 and "expected_physics" in c1["design"], c1
+assert c2["operator"] == "cut" and c2["params"]["extent"] == 0.25, c2
+print("  [OK ] MockLLM v0.4: cut + design block + failed_axis repair")
 
 print("\nRESULT:", "ALL PASS" if fails == 0 else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

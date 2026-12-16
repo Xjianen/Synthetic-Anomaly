@@ -135,7 +135,7 @@ m2, l2 = generate_anomaly(None, _fake_build,
                           sample_id="escal_test")
 check("escalation run kept (part-level consequence, object standing)",
       m2 is not None and l2[-1].accepted
-      and l2[0].call["operator"] == "remove")
+      and l2[0].call["operator"] == "cut")
 check("history entries carry the physics results",
       seen[2]["_your_previous_calls"][0]["result"]["tipped"] is False)
 

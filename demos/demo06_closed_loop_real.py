@@ -43,12 +43,17 @@ from anomalib3d.loop import (AnomalySpec, MockLLM,  # noqa: E402
 from anomalib3d import physics as phys  # noqa: E402
 from samples import zoo  # noqa: E402
 
-# fracture fraction guidance shown to the LLM (matches _helpers semantics)
-FRAC_GUIDE = ("fracture params: for vertical parts (legs/panels/doors) "
-              "'frac' is the cut height as a fraction of part height "
-              "(higher cut = more severe: 0.25 mild, 0.5 moderate, 0.75 "
-              "severe); for horizontal boards 'frac' is the width kept "
-              "by the supported side (less kept = more severe).")
+# v0.4 four-axis guidance shown to the LLM (matches SYSTEM_PROMPT)
+FRAC_GUIDE = ("Design axes: extent = defect area / part face area in "
+              "[0.02,0.60]; severity bands on measured damage_area_ratio "
+              "are mild [0,0.10], moderate [0.05,0.30], severe [0.15,0.60]. "
+              "Prefer cut(part, shape, anchor, extent, aspect, depth, seed) "
+              "for region defects; fracture's frac: vertical parts = cut "
+              "height fraction from bottom (0.25 mild..0.75 severe), "
+              "horizontal boards = width fraction kept by the supported "
+              "side. Load-bearing parts (legs/side panels) are G5-tipping "
+              "risks -- prefer non-load-bearing panels/doors/boards for "
+              "material-loss defects.")
 
 
 def build_variant(category: str):
@@ -56,13 +61,27 @@ def build_variant(category: str):
 
     def _build(sample_builder, rebuild_params, workdir, it):
         s3d.empty_scene()
+        from samples import zoo
+        zoo.CUT_META.clear()          # stale meta from a previous build
         without = set(rebuild_params.get("without", []))
         shifts = {k: tuple(v) for k, v in
                   (rebuild_params.get("shifts") or {}).items()}
         fractures = {k: float(v) for k, v in
                      (rebuild_params.get("fractures") or {}).items()}
-        obj = zoo.BUILDERS[category](without=without, shifts=shifts,
-                                     fractures=fractures)
+        cuts = {k: dict(v) for k, v in
+                (rebuild_params.get("cuts") or {}).items()}
+        if "custom_blocks" in rebuild_params:
+            # R6 sandbox route: the part is replaced by validated
+            # <part>__fNN blocks from the custom operator
+            part, blocks = rebuild_params["custom_blocks"]
+            without = without | {part}
+            base = zoo.BUILDERS[category](without=without, shifts=shifts,
+                                          fractures=fractures)
+            obj = s3d.assembly(category, base,
+                               *zoo.build_from_blocks(blocks))
+        else:
+            obj = zoo.BUILDERS[category](without=without, shifts=shifts,
+                                         fractures=fractures, cuts=cuts)
         os.makedirs(workdir, exist_ok=True)
         glb = os.path.join(workdir, f"iter_{it}.glb")
         s3d.export(obj, glb)
@@ -83,8 +102,28 @@ def run_physics_factory(sample_dir: str):
 def run_one(category: str, part: str, severity: str, mode: str,
             llm, out_root: str, render: bool, n_views: int,
             blender_bin: str, sample_id: str = "",
-            vision: bool = False) -> dict:
-    """One closed-loop run. Returns a summary dict."""
+            vision: bool = False, allow_code_edit: bool = False,
+            allow_downgrade: bool = False, debug_prompt: bool = False,
+            ) -> dict:
+    """One closed-loop run. Returns a summary dict.
+
+    severity="auto" expands into THREE runs (mild/moderate/severe) of
+    the same target under the same normal reference (R5); every other
+    value is a single run.
+    """
+    if severity == "auto":
+        rows = []
+        for sev in ("mild", "moderate", "severe"):
+            sid = sample_id or f"{category}_{part}"
+            rows.append(run_one(category, part, sev, mode, llm, out_root,
+                                render, n_views, blender_bin,
+                                sample_id=f"{sid}_{sev}",
+                                vision=vision,
+                                allow_code_edit=allow_code_edit,
+                                allow_downgrade=allow_downgrade,
+                                debug_prompt=debug_prompt))
+        return rows          # a family of three runs (main flattens)
+
     parts = zoo.part_names(category)
     if part not in parts:
         raise ValueError(f"part '{part}' not in {category} parts {parts}")
@@ -112,6 +151,7 @@ def run_one(category: str, part: str, severity: str, mode: str,
     spec = AnomalySpec(
         part=part, mode=mode, severity=severity,
         parts=parts,
+        category=category,          # v0.4: sandbox ctx + repair hints
         notes=FRAC_GUIDE,
     )
 
@@ -123,6 +163,9 @@ def run_one(category: str, part: str, severity: str, mode: str,
         llm=llm,
         workdir=sample_dir,
         sample_id=sid,
+        allow_code_edit=allow_code_edit,
+        allow_downgrade=allow_downgrade,
+        debug_prompt=debug_prompt,
     )
 
     # dump the iteration log (the closed-loop evidence trail)
@@ -211,9 +254,21 @@ def run_one(category: str, part: str, severity: str, mode: str,
         row["tipped"] = rep.get("tipped")
         row["tilt_deg"] = rep.get("tilt_deg")
         row["piece_fell_mm"] = rep.get("piece_fell_mm")
+        row["damage_area_ratio"] = rep.get("damage_area_ratio")
+        row["g2_channel"] = rep.get("g2_channel")
+        row["severity_measured"] = \
+            manifest.physics_report.get("severity_measured")
+        if manifest.physics_report.get("downgraded_from"):
+            row["downgraded_from"] = \
+                manifest.physics_report["downgraded_from"]
+            row["reason"] = (f"kept via severity downgrade "
+                             f"{row['downgraded_from']} -> "
+                             f"{row['severity_measured']} "
+                             f"(--allow-downgrade)")
         print(f"  [{sid}] KEPT after {final_it + 1} iterations "
               f"({'->'.join(row['llm_calls'])}) "
-              f"tipped={rep.get('tipped')} fell={rep.get('piece_fell_mm')}")
+              f"tipped={rep.get('tipped')} fell={rep.get('piece_fell_mm')} "
+              f"area={rep.get('damage_area_ratio')}")
 
     # optional render: anomaly RGB+mask AND the normal reference
     if render:
@@ -282,19 +337,36 @@ def run_one(category: str, part: str, severity: str, mode: str,
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--llm", choices=("mock", "real"), default="mock")
-    ap.add_argument("--categories", nargs="*", default=["chair", "stool"])
+    ap.add_argument("--categories", nargs="*",
+                    default=["chair", "stool", "table"],
+                    help="any of the 10 zoo categories: "
+                         + ", ".join(zoo.CATALOG))
     ap.add_argument("--parts", nargs="*", default=[],
                     help="part names, or 'category:part' tokens for "
                          "cross-category batches (default: one demo "
                          "part per category)")
+    ap.add_argument("--severity", default="moderate",
+                    choices=("mild", "moderate", "severe", "auto"),
+                    help="auto = generate the mild/moderate/severe "
+                         "family for each target (R5)")
     ap.add_argument("--severe", action="store_true",
-                    help="use severity=severe (default moderate)")
+                    help=argparse.SUPPRESS)   # legacy alias: --severity severe
     ap.add_argument("--mode", default="structural",
                     help="spec.mode hint (structural default)")
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--vision", action="store_true",
                     help="GLM-4.6V vision recheck of the hero render "
                          "(needs --render and --llm real)")
+    ap.add_argument("--allow-code-edit", action="store_true",
+                    help="enable the R6 sandbox: the LLM may propose "
+                         "temporary custom operators (AST-whitelisted, "
+                         "2s timeout, saved under custom_ops/)")
+    ap.add_argument("--allow-downgrade", action="store_true",
+                    help="keep G6-only failures by relabeling to the "
+                         "measured severity band (default off)")
+    ap.add_argument("--debug-prompt", action="store_true",
+                    help="dump each round's system/user message to "
+                         "prompt_it<N>.json (R1)")
     ap.add_argument("--views", type=int, default=4)
     ap.add_argument("--blender", default="blender")
     ap.add_argument("--out", default="output/m3_loop")
@@ -304,7 +376,7 @@ def main():
         "ANOMALY_LLM_MODEL", "glm-4.6v-106b-awq"))
     args = ap.parse_args()
 
-    severity = "severe" if args.severe else "moderate"
+    severity = "severe" if args.severe else args.severity
 
     if args.llm == "real":
         llm = OpenAICompatLLM(base_url=args.base_url, model=args.model)
@@ -312,11 +384,17 @@ def main():
     else:
         llm = MockLLM()
         print("[demo06] MockLLM (offline, deterministic)")
+    if args.allow_code_edit:
+        print("[demo06] code-edit sandbox ENABLED (--allow-code-edit)")
+    if args.allow_downgrade:
+        print("[demo06] severity downgrade-keep ENABLED")
 
     # default demo jobs: one interesting part per category
     demo_part = {"chair": "left_back_leg", "table": "tabletop",
                  "stool": "seat", "shelf": "shelf_middle",
-                 "wardrobe": "door_left"}
+                 "wardrobe": "door_left", "bed": "mattress",
+                 "desk": "desktop", "cabinet": "door_left",
+                 "bench": "bench_top", "nightstand": "drawer_front"}
 
     # --parts tokens:
     #   "category:part"  -> one explicit job (enables cross-category
@@ -334,7 +412,7 @@ def main():
         else:
             for cat in args.categories:
                 if cat not in zoo.CATALOG:
-                    sys.exit(f"unknown category '{cat}'; "
+                    sys.exit(f"unknown category '{cat}' in '{token}'; "
                              f"choices: {zoo.CATALOG}")
                 jobs.append((cat, token))
     if not args.parts:
@@ -349,9 +427,17 @@ def main():
     rows = []
     for cat, part in jobs:
         try:
-            rows.append(run_one(cat, part, severity, args.mode, llm,
-                                args.out, args.render, args.views,
-                                args.blender, vision=args.vision))
+            out = run_one(cat, part, severity, args.mode, llm,
+                          args.out, args.render, args.views,
+                          args.blender, vision=args.vision,
+                          allow_code_edit=args.allow_code_edit,
+                          allow_downgrade=args.allow_downgrade,
+                          debug_prompt=args.debug_prompt)
+            if isinstance(out, list):
+                # severity=auto family: one row per sub-run
+                rows.extend(out)
+            else:
+                rows.append(out)
         except Exception as e:  # noqa: BLE001
             rows.append({"sample_id": f"{cat}_{part}_{severity}",
                          "category": cat, "part": part, "kept": False,
@@ -362,8 +448,10 @@ def main():
     import csv
     fields = ["sample_id", "category", "part", "severity", "mode",
               "iterations", "kept", "llm_calls", "tipped", "tilt_deg",
-              "piece_fell_mm", "rendered", "seconds", "reason",
-              "render_error", "error"]
+              "piece_fell_mm", "damage_area_ratio", "g2_channel",
+              "severity_measured", "downgraded_from", "rendered",
+              "seconds", "reason", "render_error", "error"]
+    os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "loop_summary.csv"), "w", newline="",
               encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -374,10 +462,14 @@ def main():
     print(f"\n[demo06] kept {kept}/{len(rows)} samples -> {args.out}/")
     for r in rows:
         mark = "OK " if r.get("kept") else "!! "
+        extra = ""
+        if not r.get("kept"):
+            extra = f" -- {r.get('reason') or r.get('error', '')}"
+        elif r.get("downgraded_from"):
+            extra = (f" -- downgraded {r['downgraded_from']} -> "
+                     f"{r.get('severity_measured')}")
         print(f"  {mark}{r['sample_id']}: {r.get('llm_calls')} "
-              f"({r.get('seconds', '?')}s)"
-              + (f" -- {r.get('reason') or r.get('error', '')}"
-                 if not r.get("kept") else ""))
+              f"({r.get('seconds', '?')}s){extra}")
 
 
 if __name__ == "__main__":

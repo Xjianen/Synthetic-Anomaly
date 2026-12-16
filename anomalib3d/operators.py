@@ -33,7 +33,7 @@ import sand3d as s3d
 
 from .records import AnomalyRecord
 
-__all__ = ["remove", "misalign", "overtravel", "fracture",
+__all__ = ["remove", "misalign", "overtravel", "fracture", "cut",
            "dent", "scratch", "bump", "corrode"]
 
 
@@ -120,7 +120,42 @@ def fracture(part: str, frac: float = 0.35, at: str = "weak_section",
     frac = min(max(float(frac), 0.2), 0.8)
     rec = _rec(part, "structural.fracture", "fracture", severity, "settle",
                {"frac": frac, "at": at, "style": style}, extent="whole_part")
+    # v0.4 design-space bridge: fracture maps onto the cut profile axes
+    # (shape/anchor/extent), so downstream G6/severity-band checks read
+    # one uniform schema; the PHYSICS stays the old stump/piece semantics
+    rec.defect_profile = {"shape": "rect", "anchor": "edge",
+                          "extent": frac, "aspect": 1.0,
+                          "depth": "through", "seed": 0,
+                          "legacy_frac": True}
     params = {"fractures": {part: frac}}
+    rec.operator_args["rebuild_params"] = params
+    return _finish(rec, params)
+
+
+def cut(part: str, profile: Optional[dict] = None, *, severity: float = 0.5,
+        **profile_fields) -> tuple:
+    """structural.cut (v0.4, R2): arbitrary region / shape / depth defect.
+
+    profile (or spread kwargs): shape rect|disc|ring|strip|irregular,
+    anchor corner|edge|center|random, extent 0.02..0.60, aspect,
+    depth through|partial, seed. The geometry work happens at REBUILD
+    time (samples.zoo consumes {"cuts": {part: profile}}) -- the
+    operator validates the profile, stamps it into the record, and
+    returns the rebuild params. Damage area ratio is MEASURED by the
+    physics layer (plan_cut conservation accounting) and read by G6.
+
+    Old callers are untouched: cut is purely additive.
+    """
+    p = dict(profile or {})
+    p.update(profile_fields)               # allow ops.cut(part, shape=...)
+    # validate WITHOUT importing zoo here (operators must stay
+    # import-light); zoo/loop does the real plan_cut at build time
+    from samples._cuts import normalize_profile
+    eff = normalize_profile(p)
+    rec = _rec(part, "structural.cut", "cut", severity, "settle",
+               dict(eff), extent="partial")
+    rec.defect_profile = dict(eff)
+    params = {"cuts": {part: dict(eff)}}
     rec.operator_args["rebuild_params"] = params
     return _finish(rec, params)
 

@@ -63,6 +63,10 @@ class AnomalyRecord:
     # --- operator args, kept for reproducibility ---
     operator_args: dict = field(default_factory=dict)
 
+    # --- v0.4 design-space profile (R2/R7): shape/anchor/extent/ ---
+    # --- aspect/depth/seed as actually applied (post-clamp)      ---
+    defect_profile: dict = field(default_factory=dict)
+
     # --- measured physics (filled by the physics stage, not the LLM) ---
     measured: dict = field(default_factory=dict)
     # typical keys: com_shift, penetration_mm, float_height_mm,
@@ -82,6 +86,21 @@ class AnomalyRecord:
             errs.append(f"bad physical_intent '{self.physical_intent}'")
         if not (0.0 <= self.severity <= 1.0):
             errs.append("severity must be in [0,1]")
+        # v0.4: defect_profile, when present, must carry the canonical
+        # keys with in-range values (schema-level guard for the four
+        # design axes; physics-level G6 checks the MEASURED ratio)
+        if self.defect_profile:
+            p = self.defect_profile
+            for k in ("shape", "anchor", "extent", "aspect", "depth", "seed"):
+                if k not in p:
+                    errs.append(f"defect_profile missing key '{k}'")
+                    break
+            try:
+                ex = float(p.get("extent", -1))
+                if not (0.0 <= ex <= 1.0):
+                    errs.append("defect_profile.extent must be in [0,1]")
+            except (TypeError, ValueError):
+                errs.append("defect_profile.extent must be numeric")
         return errs
 
     def to_json(self) -> str:
