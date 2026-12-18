@@ -283,6 +283,16 @@ class OpenAICompatLLM:
         if not self.model:
             raise RuntimeError("set ANOMALY_LLM_MODEL "
                                "(e.g. glm-4.6v-106b-awq)")
+        # v0.4.3: the served-model NAME is server-owned state -- 
+        # restarts with/without --served-model-name change it (observed
+        # 2026-12-18: server now serves "/data/xiangjianen/
+        # GLM-4.6V-AWQ-4bit", the client asked for
+        # "GLM-4.6V-AWQ-4bit" ->  404 "The model does not exist"
+        # on every call). Probe /v1/models and self-heal:
+        #   * exact match        -> keep the requested name
+        #   * no match, 1 model -> adopt the served id, warn loudly
+        #   * no match, several -> keep requested, warn (do not guess)
+        self._probe_and_align_model()
         # keep_thinking: let GLM-4.6V reason openly instead of disabling
         # its thinking. The raw reply + reasoning_content are saved to
         # reply_it{N}.json so the thinking chain can be studied offline.
@@ -293,6 +303,43 @@ class OpenAICompatLLM:
         self.keep_thinking = bool(keep_thinking)
         # per-decide() snapshot of the last raw exchange
         self.last_reply: Optional[dict] = None
+
+    def _probe_and_align_model(self):
+        """GET /v1/models at startup; fix the model name if the server
+        serves a different id ( often serves the WEIGHT PATH, e.g.
+        "/data/xiangjianen/GLM-4.6V-AWQ-4bit", unless started with
+        --served-model-name). Soft-fail: unreachable server keeps the
+        requested name (the later POST will surface the real error)."""
+        import urllib.request
+        import urllib.error
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/models",
+                headers={"Authorization": f"Bearer {self.api_key}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                out = json.load(r)
+        except Exception as e:  # noqa: BLE001
+            print(f"[llm] model probe skipped ({type(e).__name__}: "
+                  f"{e}); keeping requested name '{self.model}'")
+            return
+        served = [m.get("id") for m in (out.get("data") or [])
+                  if m.get("id")]
+        if not served:
+            print(f"[llm] /v1/models returned no ids; keeping "
+                  f"requested name '{self.model}'")
+            return
+        if self.model in served:
+            return                      # exact match, nothing to do
+        if len(served) == 1:
+            print(f"[llm] WARNING: requested model '{self.model}' is not "
+                  f"served. The server has '{served[0]}' -> switching "
+                  f"(restart  with --served-model-name to pin the "
+                  f"name, or set ANOMALY_LLM_MODEL).")
+            self.model = served[0]
+        else:
+            print(f"[llm] WARNING: requested model '{self.model}' is not "
+                  f"in the served list {served}; keeping the requested "
+                  f"name (cannot auto-pick among several).")
 
     def _post_chat(self, payload: dict, timeout: int = 180) -> dict:
         """POST /v1/chat/completions with SHARED 400-repair handling.
